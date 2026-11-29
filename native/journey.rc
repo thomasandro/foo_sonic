@@ -1,0 +1,28 @@
+#include <windows.h>
+#include <commctrl.h>
+#include "resource.h"
+
+IDD_JOURNEY DIALOGEX 0, 0, 370, 278
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Foo Sonic - Sonic journey"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT           "Arrange the selected tracks in playback order.", -1, 8, 8, 350, 10
+    CONTROL         "", IDC_JOURNEY_TRACKS, "SysListView32",
+                    WS_BORDER | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER,
+                    8, 23, 354, 128
+    PUSHBUTTON      "Move &up", IDC_JOURNEY_UP, 8, 158, 56, 16
+    PUSHBUTTON      "Move &down", IDC_JOURNEY_DOWN, 68, 158, 60, 16
+    LTEXT           "&Tracks to next", -1, 146, 161, 60, 10
+    COMBOBOX        IDC_JOURNEY_COUNT, 212, 158, 47, 96, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    PUSHBUTTON      "Apply to &all gaps", IDC_JOURNEY_APPLY_ALL, 270, 158, 92, 16
+    LTEXT           "Choose 0 to play a pair back to back.", -1, 8, 182, 350, 10
+    GROUPBOX        "Intermediate track duration (m:ss or seconds)", -1, 8, 199, 354, 47
+    LTEXT           "M&inimum", -1, 17, 215, 38, 10
+    EDITTEXT        IDC_JOURNEY_MIN_DURATION, 58, 212, 56, 14, ES_AUTOHSCROLL
+    LTEXT           "Ma&ximum", -1, 127, 215, 38, 10
+    EDITTEXT        IDC_JOURNEY_MAX_DURATION, 168, 212, 56, 14, ES_AUTOHSCROLL
+    LTEXT           "Leave either field blank for no limit.", IDC_JOURNEY_DURATION_HELP, 17, 231, 334, 10
+    DEFPUSHBUTTON   "Create playlist", IDOK, 221, 254, 73, 16
+    PUSHBUTTON      "Cancel", IDCANCEL, 301, 254, 61, 16
+END

@@ -1,0 +1,350 @@
+#include "search.h"
+
+#include <windows.h>
+#include <objbase.h>
+
+#include <fstream>
+#include <iomanip>
+#include <limits>
+#include <locale>
+#include <sstream>
+#include <stdexcept>
+#include <string_view>
+#include <system_error>
+
+namespace fs = std::filesystem;
+
+namespace sonic {
+namespace {
+
+class Handle {
+public:
+    explicit Handle(HANDLE value) : value_(value) {}
+    ~Handle() { if (value_) CloseHandle(value_); }
+    Handle(const Handle&) = delete;
+    Handle& operator=(const Handle&) = delete;
+    HANDLE get() const { return value_; }
+private:
+    HANDLE value_;
+};
+
+[[noreturn]] void fail_windows(const char* operation) {
+    throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), operation);
+}
+
+class BackendFiles {
+public:
+    explicit BackendFiles(const wchar_t* output_name) {
+        GUID id{};
+        wchar_t suffix[40]{};
+        if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, suffix, 40)) {
+            throw std::runtime_error("Could not reserve a temporary Foo Sonic directory.");
+        }
+        const auto directory = fs::temp_directory_path() / (std::wstring(L"foo_sonic-") + suffix);
+        manifest = directory / L"library.txt";
+        durations = directory / L"durations.txt";
+        output = directory / output_name;
+        log = directory / L"backend.log";
+        if (!fs::create_directory(directory)) {
+            throw std::runtime_error("Could not create a temporary Foo Sonic directory.");
+        }
+    }
+
+    ~BackendFiles() {
+        std::error_code ignored;
+        fs::remove(manifest, ignored);
+        fs::remove(durations, ignored);
+        fs::remove(output, ignored);
+        fs::remove(log, ignored);
+        fs::remove(output.parent_path(), ignored);
+    }
+
+    fs::path manifest;
+    fs::path durations;
+    fs::path output;
+    fs::path log;
+};
+
+class BackendLog {
+public:
+    explicit BackendLog(const fs::path& path) : path_(path) {}
+
+    void poll(const std::function<void(const std::string&)>& update) {
+        const auto now = GetTickCount64();
+        if (now < next_read_) return;
+        next_read_ = now + 750;
+        std::ifstream log(path_, std::ios::binary);
+        log.seekg(offset_);
+        std::string line;
+        while (std::getline(log, line) && !log.eof()) {
+            offset_ += static_cast<std::streamoff>(line.size()) + 1;
+            update(line);
+        }
+    }
+
+private:
+    const fs::path& path_;
+    std::streamoff offset_ = 0;
+    ULONGLONG next_read_ = 0;
+};
+
+std::wstring quote_argument(const std::wstring& value) {
+    std::wstring quoted = L"\"";
+    size_t backslashes = 0;
+    for (const wchar_t ch : value) {
+        if (ch == L'\\') {
+            ++backslashes;
+            continue;
+        }
+        quoted.append(ch == L'"' ? backslashes * 2 + 1 : backslashes, L'\\');
+        quoted.push_back(ch);
+        backslashes = 0;
+    }
+    quoted.append(backslashes * 2, L'\\');
+    quoted.push_back(L'"');
+    return quoted;
+}
+
+void run_backend(const fs::path& python, const fs::path& root, const fs::path& database,
+                 const fs::path& input, const BackendFiles& files, const char* operation,
+                 const std::function<void()>& guard,
+                 const std::vector<std::wstring>& options = {}) {
+    guard();
+    std::wstring command = quote_argument(python.native()) + L" -X utf8 -m foo_sonic.foobar_bridge";
+    for (const auto& option : options) command += L" " + quote_argument(option);
+    for (const auto* argument : {&database, &input, &files.output, &files.log}) {
+        command += L" " + quote_argument(argument->native());
+    }
+
+    Handle job(CreateJobObjectW(nullptr, nullptr));
+    if (!job.get()) fail_windows("CreateJobObject");
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(job.get(), JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
+        fail_windows("SetInformationJobObject");
+    }
+
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(python.c_str(), command.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW | CREATE_SUSPENDED | BELOW_NORMAL_PRIORITY_CLASS,
+                        nullptr, root.c_str(), &startup, &process)) {
+        fail_windows("Could not start the foo_sonic backend");
+    }
+    Handle child(process.hProcess);
+    Handle thread(process.hThread);
+    if (!AssignProcessToJobObject(job.get(), child.get())) {
+        const auto error = GetLastError();
+        TerminateProcess(child.get(), 1);
+        WaitForSingleObject(child.get(), 5000);
+        throw std::system_error(static_cast<int>(error), std::system_category(),
+                                "Could not supervise the foo_sonic backend");
+    }
+    DWORD exit_code = 0;
+    try {
+        if (ResumeThread(thread.get()) == static_cast<DWORD>(-1)) fail_windows("ResumeThread");
+        for (;;) {
+            guard();
+            const auto result = WaitForSingleObject(child.get(), 100);
+            if (result == WAIT_OBJECT_0) break;
+            if (result != WAIT_TIMEOUT) fail_windows("WaitForSingleObject");
+        }
+        if (!GetExitCodeProcess(child.get(), &exit_code)) fail_windows("GetExitCodeProcess");
+    } catch (...) {
+        TerminateJobObject(job.get(), 1);
+        WaitForSingleObject(child.get(), 5000);
+        throw;
+    }
+    if (exit_code != 0) {
+        std::ifstream log(files.log, std::ios::binary);
+        char detail[2048]{};
+        log.seekg(0, std::ios::end);
+        const auto end = log.tellg();
+        if (end > std::streamoff(sizeof(detail) - 1)) {
+            log.seekg(-static_cast<std::streamoff>(sizeof(detail) - 1), std::ios::end);
+            std::string partial_line;
+            std::getline(log, partial_line);
+        } else {
+            log.seekg(0);
+        }
+        log.read(detail, sizeof(detail) - 1);
+        throw std::runtime_error(std::string(operation) + " failed (exit code " + std::to_string(exit_code) + ").\n" + detail);
+    }
+}
+
+std::vector<std::string> read_playlist(const fs::path& file, std::size_t max_items) {
+    std::ifstream stream(file, std::ios::binary);
+    std::string line;
+    std::getline(stream, line);
+    if (line.ends_with('\r')) line.pop_back();
+    if (line.starts_with("\xef\xbb\xbf")) line.erase(0, 3);
+    if (line != "#EXTM3U") throw std::runtime_error("The backend returned an invalid playlist.");
+    std::vector<std::string> paths;
+    while (std::getline(stream, line)) {
+        if (line.ends_with('\r')) line.pop_back();
+        if (line.empty() || !utf8_path(line).is_absolute() || paths.size() == max_items) {
+            throw std::runtime_error("The backend returned an invalid playlist entry.");
+        }
+        paths.push_back(std::move(line));
+    }
+    if (!stream.eof()) throw std::runtime_error("Could not read the result playlist.");
+    return paths;
+}
+
+fs::path backend_python(const fs::path& root, const fs::path& database, bool create_index = false) {
+    if (!root.is_absolute()) {
+        throw std::runtime_error("Set the path to the foo_sonic folder in Preferences > Advanced > Tools > Foo Sonic.");
+    }
+    auto python = root / L"python" / L"pythonw.exe";
+    if (!fs::is_regular_file(python)) python = root / L".venv" / L"Scripts" / L"pythonw.exe";
+    if (!fs::is_regular_file(python)) {
+        throw std::runtime_error("Python is missing from the foo_sonic folder. Run setup.ps1 there first.");
+    }
+    if (!database.is_absolute() || (!create_index && !fs::is_regular_file(database))) {
+        throw std::runtime_error("Run Library > Foo Sonic > Index new or changed tracks, "
+            "or set the path to an existing SQLite index in Preferences > Advanced > Tools > Foo Sonic.");
+    }
+    return python;
+}
+
+}
+
+fs::path utf8_path(const std::string& path) {
+    return fs::path(std::u8string_view(reinterpret_cast<const char8_t*>(path.data()), path.size()));
+}
+
+std::vector<std::string> find_neighbors(const SearchRequest& request,
+                                        const std::function<void()>& guard) {
+    const auto python = backend_python(request.root, request.database);
+    if (!request.seed.is_absolute() || !fs::is_regular_file(request.seed)) {
+        throw std::runtime_error("The selected track is not an accessible file.");
+    }
+    BackendFiles files(L"neighbors.m3u8");
+    run_backend(python, request.root, request.database, request.seed, files, "Search", guard);
+    return read_playlist(files.output, 20);
+}
+
+std::vector<std::string> find_journey(const fs::path& root, const fs::path& database,
+                                    const std::vector<JourneyStop>& stops,
+                                    const DurationRange& durations,
+                                    const std::function<void(std::ostream&)>& write_durations,
+                                    const std::function<void(std::size_t, std::size_t)>& progress,
+                                    const std::function<void()>& guard) {
+    const auto python = backend_python(root, database);
+    if (stops.size() < 2 || stops.back().tracks_after != 0 ||
+        stops.size() > (std::numeric_limits<std::size_t>::max)() / (max_intermediate_tracks + 1)) {
+        throw std::runtime_error("Select at least two different tracks for a sonic journey.");
+    }
+    BackendFiles files(L"journey.m3u8");
+    std::ofstream manifest(files.manifest, std::ios::binary);
+    std::size_t expected = stops.size();
+    for (const auto& stop : stops) {
+        guard();
+        if (stop.tracks_after > max_intermediate_tracks) {
+            throw std::runtime_error("Invalid number of tracks between journey stops.");
+        }
+        const auto path = stop.path.u8string();
+        if (path.find_first_of(u8"\t\n\r") != std::u8string::npos ||
+            !stop.path.is_absolute() || !fs::is_regular_file(stop.path)) {
+            throw std::runtime_error("All selected tracks must be accessible audio files.");
+        }
+        manifest << stop.tracks_after << '\t' << reinterpret_cast<const char*>(path.c_str()) << '\n';
+        expected += stop.tracks_after;
+    }
+    manifest.close();
+    if (!manifest) throw std::runtime_error("Could not save the sonic journey plan.");
+
+    std::vector<std::wstring> options{L"--journey-plan"};
+    if (expected > stops.size() && durations.active()) {
+        if (durations.minimum) {
+            options.emplace_back(L"--min-duration");
+            options.push_back(std::to_wstring(*durations.minimum));
+        }
+        if (durations.maximum) {
+            options.emplace_back(L"--max-duration");
+            options.push_back(std::to_wstring(*durations.maximum));
+        }
+        std::ofstream metadata(files.durations, std::ios::binary);
+        if (!metadata) throw std::runtime_error("Could not open the track duration list for writing.");
+        metadata.imbue(std::locale::classic());
+        metadata << std::setprecision(std::numeric_limits<double>::max_digits10);
+        write_durations(metadata);
+        metadata.close();
+        if (!metadata) throw std::runtime_error("Could not save the track durations.");
+        options.emplace_back(L"--duration-metadata");
+        options.push_back(files.durations.native());
+    }
+
+    const auto total = stops.size() - 1;
+    BackendLog log(files.log);
+    progress(0, total);
+    run_backend(python, root, database, files.manifest, files, "Sonic journey", [&] {
+        guard();
+        log.poll([&](const std::string& line) {
+            if (!line.starts_with("Journey segment ")) return;
+            std::istringstream record(line.substr(16));
+            std::size_t completed;
+            if (record >> completed && completed < total) progress(completed, total);
+        });
+    }, options);
+
+    auto result = read_playlist(files.output, expected);
+    if (result.size() != expected) {
+        throw std::runtime_error("The backend returned an incomplete sonic journey.");
+    }
+    std::size_t position = 0;
+    for (const auto& stop : stops) {
+        guard();
+        if (!fs::equivalent(utf8_path(result[position]), stop.path)) {
+            throw std::runtime_error("The backend changed the order of the selected tracks.");
+        }
+        position += 1 + stop.tracks_after;
+    }
+    progress(total, total);
+    return result;
+}
+
+IndexSummary index_library(const fs::path& root, const fs::path& database,
+                           const std::function<std::size_t(std::ostream&)>& write_paths,
+                           const std::function<void(std::size_t, std::size_t, std::size_t)>& progress,
+                           const std::function<void()>& guard, bool create_index) {
+    const auto python = backend_python(root, database, create_index);
+    BackendFiles files(L"summary.txt");
+    std::ofstream manifest(files.manifest, std::ios::binary);
+    if (!manifest) throw std::runtime_error("Could not write the list of library files.");
+    const auto submitted = write_paths(manifest);
+    manifest.close();
+    if (!manifest) throw std::runtime_error("Could not save the list of library files.");
+    if (submitted == 0) return {};
+
+    BackendLog log(files.log);
+    progress(0, submitted, 0);
+    std::vector<std::wstring> options{L"--index"};
+    if (create_index && !fs::exists(database)) options.emplace_back(L"--create-index");
+    run_backend(python, root, database, files.manifest, files, "Indexing", [&] {
+        guard();
+        log.poll([&](const std::string& line) {
+            std::istringstream record(line);
+            std::size_t examined, indexed, failed;
+            std::string examined_label, indexed_label, failed_label;
+            if (record >> examined >> examined_label >> indexed >> indexed_label >> failed >> failed_label &&
+                examined_label == "examined," && indexed_label == "indexed," && failed_label == "failed") {
+                progress(examined, submitted, indexed);
+            }
+        });
+    }, options);
+
+    IndexSummary result;
+    std::ifstream summary(files.output);
+    if (!(summary >> result.examined >> result.indexed >> result.unchanged >> result.failed >>
+          result.known_errors >> result.deferred >> result.skipped) ||
+        result.examined + result.skipped != submitted ||
+        result.indexed + result.unchanged + result.failed + result.known_errors + result.deferred != result.examined) {
+        throw std::runtime_error("The backend returned an invalid indexing summary.");
+    }
+    progress(submitted, submitted, result.indexed);
+    return result;
+}
+
+}

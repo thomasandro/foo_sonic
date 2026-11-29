@@ -1,0 +1,267 @@
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+import wave
+from unittest.mock import patch
+
+import numpy as np
+
+from foo_sonic.audio import (
+    DIMENSIONS, MEL_BANDS, PATCH_FRAMES, SAMPLE_RATE, Decoder, TrackError, clip_ranges,
+    log_mel_patches, model_bytes,
+)
+from foo_sonic.catalog import Track, index, lookup, neighbors, open_catalog, save_results
+
+
+MODEL = Path("data/musicnn_embedding.onnx").absolute()
+
+
+def unit_vector(dimension=0):
+    vector = np.zeros(DIMENSIONS, dtype="<f4")
+    vector[dimension] = 1
+    return vector
+
+
+def create_wav(path, pitch, seconds=4):
+    time = np.arange(seconds * SAMPLE_RATE, dtype=np.float64) / SAMPLE_RATE
+    samples = np.sin(2 * np.pi * pitch * time) + 0.3 * np.sin(4 * np.pi * pitch * time)
+    samples *= 0.4 * (0.8 + 0.2 * np.cos(2 * np.pi * 2 * time))
+    with wave.open(str(path), "wb") as output:
+        output.setparams((1, 2, SAMPLE_RATE, 0, "NONE", ""))
+        output.writeframes((samples * 32767).astype("<i2").tobytes())
+
+
+class AudioTests(unittest.TestCase):
+    def test_mp3_retry_reprobes_and_discards_partial_automatic_audio(self):
+        path = Path("misdetected.MP3")
+        samples = np.ones(10, dtype="<f4").tobytes()
+
+        def decode(command):
+            if command[0] == "ffprobe":
+                if command[-3:-1] == ["-f", "mp3"]:
+                    return b'{"format":{"duration":"10"}}'
+                return b'{"format":{"duration":"100"}}'
+            if command[command.index("-i") - 2:command.index("-i")] == ["-f", "mp3"]:
+                self.assertEqual(command[command.index("-ss") + 1], "0.000000")
+                return samples
+            if "15.500000" in command:
+                return bytes(len(samples))
+            raise TrackError("Header missing")
+
+        with patch("foo_sonic.audio.shutil.which", side_effect=lambda name: name):
+            with patch("foo_sonic.audio.run_decoder", side_effect=decode) as run:
+                clips = Decoder().clips(path)
+        self.assertEqual(run.call_count, 5)
+        self.assertEqual(len(clips), 1)
+        np.testing.assert_array_equal(clips[0], np.ones(10, dtype="<f4"))
+
+    def test_short_clips_and_log_mel(self):
+        self.assertEqual(clip_ranges(None), [(0, 27)])
+        self.assertEqual(clip_ranges(12), [(0, 27)])
+        self.assertEqual(clip_ranges(100), [(15.5, 9), (45.5, 9), (75.5, 9)])
+        for seconds, expected in ((1, 1), (9, 3), (27, 9)):
+            with self.subTest(seconds=seconds):
+                pcm = np.zeros(seconds * SAMPLE_RATE, dtype=np.float32)
+                patches = log_mel_patches(pcm)
+                self.assertEqual(patches.shape, (expected, PATCH_FRAMES, MEL_BANDS))
+                self.assertEqual(patches.dtype, np.float32)
+                self.assertFalse(np.any(patches))
+
+    def test_unverified_weights_are_rejected(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "model.onnx"
+            path.write_bytes(b"invalid")
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                model_bytes(path)
+
+
+class CatalogueTests(unittest.TestCase):
+    def setUp(self):
+        temporary = self.enterContext(TemporaryDirectory())
+        self.folder = Path(temporary)
+        self.database = self.folder / "test.sqlite3"
+
+    def audio_file(self, name):
+        path = self.folder / name
+        path.write_bytes(b"test")
+        return Track.read(path)
+
+    def test_top_twenty_across_batches(self):
+        seed = self.audio_file("référence.wav")
+        data = [(seed, unit_vector().tobytes(), None)]
+        expected = []
+        for number in range(25):
+            file = self.audio_file(f"titre {number:02d}.wav")
+            radians = (26 - number) / 20
+            vector = np.zeros(DIMENSIONS, dtype="<f4")
+            vector[:2] = [np.cos(radians), np.sin(radians)]
+            data.append((file, vector.tobytes(), None))
+            expected.insert(0, str(file.path))
+        data.append((self.audio_file("cassé.wav"), None, "invalid audio"))
+        with open_catalog(self.database, write=True) as conn:
+            self.assertEqual(save_results(conn, data), (26, 1, 0))
+        with open_catalog(self.database) as conn, patch("foo_sonic.catalog.SEARCH_BATCH_SIZE", 7):
+            results = neighbors(conn, unit_vector(), seed.key, 20)
+        self.assertEqual([result.path for result in results], expected[:20])
+        self.assertTrue(all(a.score > b.score for a, b in zip(results, results[1:])))
+
+    def test_incremental_retry_and_modified_file(self):
+        good = self.audio_file("good.wav")
+        bad = self.audio_file("bad.wav")
+
+        class FakeEmbedder:
+            def embed(self, path):
+                if path.read_bytes() == b"broken":
+                    raise TrackError("broken")
+                return unit_vector()
+
+        bad.path.write_bytes(b"broken")
+        with open_catalog(self.database, write=True) as conn:
+            first = index(conn, [self.folder], FakeEmbedder(), 2, False)
+            self.assertEqual((first["indexed"], first["failed"]), (1, 1))
+            repeat = index(conn, [self.folder], FakeEmbedder(), 2, False)
+            self.assertEqual((repeat["unchanged"], repeat["known_errors"]), (1, 1))
+            retry = index(conn, [self.folder], FakeEmbedder(), 2, True)
+            self.assertEqual(retry["failed"], 1)
+            good.path.write_bytes(b"changed")
+            bad.path.write_bytes(b"fixed")
+            updated = index(conn, [self.folder], FakeEmbedder(), 2, False)
+            self.assertEqual(updated["indexed"], 2)
+            self.assertIsNone(lookup(conn, bad.key)[3])
+
+    def test_file_changed_during_analysis_is_deferred(self):
+        track = self.audio_file("changing.wav")
+        track.path.write_bytes(b"changed")
+        with open_catalog(self.database, write=True) as conn:
+            self.assertEqual(save_results(conn, [(track, unit_vector().tobytes(), None)]), (0, 0, 1))
+            self.assertIsNone(lookup(conn, track.key))
+
+    def test_rejects_an_unrelated_database(self):
+        conn = sqlite3.connect(self.database)
+        conn.execute("CREATE TABLE data (id INTEGER)")
+        conn.close()
+        with self.assertRaisesRegex(ValueError, "Incompatible catalogue"):
+            with open_catalog(self.database, write=True):
+                self.fail("Unrelated database accepted")
+
+
+@unittest.skipUnless(
+    MODEL.is_file() and shutil.which("ffmpeg") and shutil.which("ffprobe"),
+    "The integration test requires the pinned model, FFmpeg and FFprobe.",
+)
+class IntegrationTests(unittest.TestCase):
+    def test_library_bridge_can_create_a_new_index(self):
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        database = folder / "Nouveau profil" / "foo_sonic" / "sonic.sqlite3"
+        track = folder / "Première piste.wav"
+        create_wav(track, 440)
+        manifest, summary, log = [folder / name for name in ("library.txt", "summary.txt", "backend.log")]
+        manifest.write_text(str(track) + "\n", encoding="utf-8")
+        command = [sys.executable, "-X", "utf8", "-m", "foo_sonic.foobar_bridge", "--index"]
+        files = list(map(str, (database, manifest, summary, log)))
+        failed = subprocess.run([*command, *files], capture_output=True, timeout=120)
+        self.assertEqual(failed.returncode, 1)
+        self.assertFalse(database.exists())
+        result = subprocess.run([*command, "--create-index", *files], capture_output=True, timeout=120)
+        self.assertEqual(result.returncode, 0, log.read_text(encoding="utf-8"))
+        self.assertEqual(list(map(int, summary.read_text().split())), [1, 1, 0, 0, 0, 0, 0])
+        with open_catalog(database) as conn:
+            self.assertIsNotNone(lookup(conn, Track.read(track).key)[2])
+
+    def test_library_bridge_updates_the_existing_catalogue_incrementally(self):
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        database = folder / "Index existant.sqlite3"
+        existing = folder / "Déjà traité.wav"
+        changed = folder / "Modifié.wav"
+        new = folder / "Nouveau.wav"
+        broken = folder / "Erreur déjà connue.mp3"
+        untouched = folder / "Hors médiathèque.wav"
+        for number, filename in enumerate((existing, changed, new, untouched)):
+            create_wav(filename, 220 + number * 100)
+        broken.write_bytes(b"invalid MP3")
+        initial = subprocess.run(
+            [sys.executable, "-X", "utf8", "-m", "foo_sonic", "--db", str(database),
+             "index", *map(str, (existing, changed, broken, untouched))],
+            capture_output=True, timeout=120,
+        )
+        self.assertEqual(initial.returncode, 0, initial.stderr)
+        with open_catalog(database) as conn:
+            previous = lookup(conn, Track.read(existing).key)
+            kept = lookup(conn, Track.read(untouched).key)
+            known_error = lookup(conn, Track.read(broken).key)
+        create_wav(changed, 640, seconds=5)
+        manifest = folder / "Sélection de la médiathèque.txt"
+        manifest.write_text("\n".join(map(str, (
+            existing, changed, new, broken, folder / "Absent.wav", folder / "Pistes.cue",
+        ))) + "\n", encoding="utf-8-sig")
+        summary = folder / "summary.txt"
+        log = folder / "backend.log"
+        result = subprocess.run(
+            [sys.executable, "-X", "utf8", "-m", "foo_sonic.foobar_bridge", "--index",
+             *map(str, (database, manifest, summary, log))],
+            capture_output=True, timeout=120,
+        )
+        self.assertEqual(result.returncode, 0, log.read_text(encoding="utf-8") if log.exists() else result.stderr)
+        self.assertEqual(list(map(int, summary.read_text().split())), [5, 2, 1, 0, 1, 1, 1])
+        with open_catalog(database) as conn:
+            self.assertEqual(lookup(conn, Track.read(existing).key), previous)
+            self.assertEqual(lookup(conn, Track.read(untouched).key), kept)
+            self.assertEqual(lookup(conn, Track.read(broken).key), known_error)
+            self.assertEqual(lookup(conn, Track.read(changed).key)[:2],
+                             (changed.stat().st_mtime_ns, changed.stat().st_size))
+            self.assertIsNotNone(lookup(conn, Track.read(new).key)[2])
+            self.assertEqual(conn.execute("SELECT count(*) FROM tracks").fetchone(), (5,))
+
+    def test_cli_with_real_audio_and_weights(self):
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        tracks = folder / "Musique éléctro"
+        tracks.mkdir()
+        seed = tracks / "01. Référence.wav"
+        create_wav(seed, 220)
+        lossless = tracks / "Même morceau.flac"
+        for path in (lossless, tracks / "Même morceau.mp3", tracks / "Même morceau.m4a"):
+            subprocess.run(
+                ["ffmpeg", "-v", "error", "-nostdin", "-i", str(seed), str(path)],
+                check=True, capture_output=True, timeout=30,
+            )
+        for number in range(21):
+            create_wav(tracks / f"Autre {number:02d}.wav", 330 + number * 23, 31 if number == 0 else 4)
+        (tracks / "Invalide.mp3").write_bytes(b"not audio")
+
+        def cli(*args, check=True):
+            process = subprocess.run(
+                [sys.executable, "-m", "foo_sonic", "--db", str(folder / "test.sqlite3"),
+                 "--model", str(MODEL), *map(str, args)],
+                capture_output=True, encoding="utf-8", errors="replace", timeout=120,
+                env={**os.environ, "PYTHONUTF8": "1"},
+            )
+            if check:
+                self.assertEqual(process.returncode, 0, process.stderr)
+            return process
+
+        initial = json.loads(cli("index", tracks, "--workers", 2).stdout)
+        self.assertEqual((initial["indexed"], initial["failed"]), (25, 1))
+        repeat = json.loads(cli("index", tracks).stdout)
+        self.assertEqual((repeat["indexed"], repeat["unchanged"], repeat["known_errors"]), (0, 25, 1))
+        self.assertEqual(json.loads(cli("status").stdout), {"indexed": 25, "failed": 1})
+
+        playlist = folder / "Voisins.m3u8"
+        result = json.loads(cli("similar", seed, "--json", "--m3u8", playlist).stdout)
+        self.assertEqual(len(result), 20)
+        self.assertEqual(result[0]["path"], str(lossless))
+        self.assertAlmostEqual(result[0]["score"], 1.0, places=5)
+        self.assertNotIn(str(seed), [match["path"] for match in result])
+        self.assertEqual(playlist.read_text(encoding="utf-8-sig").splitlines(),
+                         ["#EXTM3U", *(match["path"] for match in result)])
+        self.assertEqual(cli("similar", seed, "--m3u8", playlist, check=False).returncode, 1)
+
+        external = folder / "Autre référence.wav"
+        shutil.copyfile(seed, external)
+        external_matches = json.loads(cli("similar", external, "--json").stdout)
+        self.assertIn(str(seed), [match["path"] for match in external_matches[:2]])

@@ -1,0 +1,253 @@
+"""Incremental catalogue and exact cosine search in bounded batches."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import dataclass
+from collections.abc import Iterable
+from itertools import batched
+import os
+from pathlib import Path
+import sqlite3
+import sys
+from time import monotonic
+
+import numpy as np
+
+from .audio import DIMENSIONS, PIPELINE_ID, Embedder, TrackError
+
+
+AUDIO_EXTENSIONS = {
+    ".aac", ".aif", ".aiff", ".alac", ".ape", ".dsf", ".dff", ".flac", ".m4a",
+    ".m4b", ".mp2", ".mp3", ".mp4", ".mpc", ".ogg", ".oga", ".opus", ".tak",
+    ".tta", ".wav", ".wma", ".wv",
+}
+VECTOR_BYTES = DIMENSIONS * np.dtype("<f4").itemsize
+SEARCH_BATCH_SIZE = 4096
+
+
+@dataclass(frozen=True)
+class Track:
+    path: Path
+    key: str
+    mtime_ns: int
+    size: int
+
+    @classmethod
+    def read(cls, path: Path):
+        stat = path.stat()
+        return cls(path, path_key(path), stat.st_mtime_ns, stat.st_size)
+
+
+@dataclass(frozen=True)
+class Neighbor:
+    path: str
+    score: float
+
+
+def path_key(path: Path) -> str:
+    return os.path.normcase(os.path.abspath(path))
+
+
+def write_playlist(destination: Path, paths: Iterable[str]) -> None:
+    paths = list(paths)
+    if any("\n" in path or "\r" in path for path in paths):
+        raise ValueError("A result contains a line break and cannot be exported to M3U8.")
+    with destination.open("x", encoding="utf-8-sig", newline="\r\n") as playlist:
+        playlist.write("#EXTM3U\n")
+        playlist.writelines(f"{path}\n" for path in paths)
+
+
+def log(message: str) -> None:
+    print(message, file=sys.stderr, flush=True)
+
+
+def walk_audio(roots: list[Path], on_error):
+    for root in roots:
+        if root.is_file():
+            if root.suffix.lower() not in AUDIO_EXTENSIONS:
+                raise ValueError(f"Unsupported audio extension: {root}")
+            yield root
+            continue
+        for folder, directories, files in os.walk(root, onerror=on_error):
+            parent = Path(folder)
+            directories[:] = [
+                name for name in directories if not (parent / name).is_junction()
+            ]
+            for name in files:
+                path = parent / name
+                if path.suffix.lower() in AUDIO_EXTENSIONS:
+                    yield path
+
+
+@contextmanager
+def open_catalog(path: Path, write: bool = False, *, create: bool = True):
+    if write and create:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    mode = "ro"
+    if write:
+        mode = "rwc" if create else "rw"
+    conn = sqlite3.connect(
+        path.absolute().as_uri() + f"?mode={mode}",
+        uri=True, timeout=30,
+    )
+    try:
+        if write:
+            conn.execute("BEGIN IMMEDIATE")
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version == 0 and write and create and not conn.execute("SELECT 1 FROM sqlite_schema").fetchone():
+            conn.execute("CREATE TABLE pipeline (id TEXT NOT NULL)")
+            conn.execute("INSERT INTO pipeline VALUES (?)", (PIPELINE_ID,))
+            conn.execute(f"""
+                CREATE TABLE tracks (
+                    id INTEGER PRIMARY KEY,
+                    path_key TEXT NOT NULL UNIQUE,
+                    path TEXT NOT NULL,
+                    mtime_ns INTEGER NOT NULL,
+                    size INTEGER NOT NULL,
+                    embedding BLOB CHECK (length(embedding) = {VECTOR_BYTES}),
+                    error TEXT,
+                    CHECK ((embedding IS NULL) <> (error IS NULL))
+                )
+            """)
+            conn.execute("PRAGMA user_version = 1")
+            version = 1
+        if version != 1 or conn.execute("SELECT id FROM pipeline").fetchall() != [(PIPELINE_ID,)]:
+            raise ValueError("Incompatible catalogue. Use a separate database for this pipeline.")
+        if write:
+            conn.commit()
+            conn.execute("PRAGMA journal_mode = WAL")
+        yield conn
+    finally:
+        conn.close()
+
+
+def lookup(conn: sqlite3.Connection, key: str):
+    return conn.execute(
+        "SELECT mtime_ns, size, embedding, error FROM tracks WHERE path_key = ?", (key,)
+    ).fetchone()
+
+
+def analyze(embedder: Embedder, track: Track):
+    try:
+        vector = embedder.embed(track.path).astype("<f4", copy=False).tobytes()
+    except (TrackError, OSError) as exc:
+        return track, None, str(exc)
+    return track, vector, None
+
+
+def save_results(conn: sqlite3.Connection, results) -> tuple[int, int, int]:
+    saved = failed = deferred = 0
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        for track, vector, error in results:
+            try:
+                unchanged = Track.read(track.path) == track
+            except OSError as exc:
+                log(f"Skipped: {exc}")
+                deferred += 1
+                continue
+            if not unchanged:
+                log(f"Changed during indexing, will retry: {track.path}")
+                deferred += 1
+                continue
+            cursor = conn.execute("""
+                INSERT INTO tracks (path_key, path, mtime_ns, size, embedding, error)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT (path_key) DO UPDATE SET
+                    path = excluded.path, mtime_ns = excluded.mtime_ns, size = excluded.size,
+                    embedding = excluded.embedding, error = excluded.error
+                WHERE tracks.mtime_ns <> excluded.mtime_ns OR tracks.size <> excluded.size
+                    OR tracks.embedding IS NULL
+            """, (track.key, str(track.path), track.mtime_ns, track.size, vector, error))
+            if cursor.rowcount == 0:
+                deferred += 1
+            elif error is None:
+                saved += 1
+            else:
+                failed += 1
+                log(f"Failed: {track.path}: {error}")
+    return saved, failed, deferred
+
+
+def index(
+    conn: sqlite3.Connection, roots: list[Path], embedder: Embedder, workers: int,
+    retry_errors: bool,
+) -> dict:
+    walk_errors = 0
+
+    def report_walk_error(exc: OSError) -> None:
+        nonlocal walk_errors
+        walk_errors += 1
+        log(f"Could not scan: {exc}")
+
+    result = index_paths(conn, walk_audio(roots, report_walk_error), embedder, workers, retry_errors)
+    return {**result, "walk_errors": walk_errors}
+
+
+def index_paths(
+    conn: sqlite3.Connection, paths: Iterable[Path], embedder: Embedder, workers: int,
+    retry_errors: bool,
+) -> dict:
+    stats = {
+        "examined": 0, "indexed": 0, "failed": 0, "unchanged": 0,
+        "known_errors": 0, "deferred": 0,
+    }
+    started = last_report = monotonic()
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for batch in batched(paths, min(32, 4 * workers)):
+            pending = {}
+            for path in batch:
+                stats["examined"] += 1
+                try:
+                    track = Track.read(path)
+                except OSError as exc:
+                    log(f"Skipped: {exc}")
+                    stats["deferred"] += 1
+                    continue
+                row = lookup(conn, track.key)
+                if track.key in pending:
+                    stats["unchanged"] += 1
+                    continue
+                if row and row[:2] == (track.mtime_ns, track.size):
+                    if row[3] is None:
+                        stats["unchanged"] += 1
+                        continue
+                    if not retry_errors:
+                        stats["known_errors"] += 1
+                        continue
+                pending[track.key] = track
+            try:
+                results = list(pool.map(lambda track: analyze(embedder, track), pending.values()))
+            except KeyboardInterrupt:
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
+            if results:
+                saved, failed, deferred = save_results(conn, results)
+                stats["indexed"] += saved
+                stats["failed"] += failed
+                stats["deferred"] += deferred
+            if monotonic() - last_report >= 5:
+                log(f'{stats["examined"]} examined, {stats["indexed"]} indexed, {stats["failed"]} failed')
+                last_report = monotonic()
+    return {**stats, "seconds": round(monotonic() - started, 3)}
+
+
+def neighbors(conn: sqlite3.Connection, query: np.ndarray, omit_key: str, limit: int) -> list[Neighbor]:
+    best = []
+    cursor = conn.execute("""
+        SELECT id, embedding FROM tracks
+        WHERE embedding IS NOT NULL AND path_key <> ?
+    """, (omit_key,))
+    while rows := cursor.fetchmany(SEARCH_BATCH_SIZE):
+        ids = np.fromiter((row[0] for row in rows), dtype=np.int64, count=len(rows))
+        matrix = np.frombuffer(b"".join(row[1] for row in rows), dtype="<f4").reshape(-1, DIMENSIONS)
+        scores = np.einsum("ij,j->i", matrix, query)
+        order = np.lexsort((ids, -scores))[:limit]
+        best.extend((-float(scores[i]), int(ids[i])) for i in order)
+        best = sorted(best)[:limit]
+    results = []
+    for negative_score, row_id in best:
+        path, = conn.execute("SELECT path FROM tracks WHERE id = ?", (row_id,)).fetchone()
+        results.append(Neighbor(path, min(1.0, max(-1.0, -negative_score))))
+    return results
