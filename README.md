@@ -12,6 +12,8 @@ similar tracks, sonic journeys and DJ Stretch.
 2. Add your music to the foobar2000 media library, then choose
    **Library → Foo Sonic → Index new or changed tracks**. If you already use Foo
    Sonic, the same index works with the new version.
+   To index a smaller batch, select tracks in a playlist and right-click **Foo Sonic →
+   Index current selection**.
 3. Right-click one track for **Find 20 similar tracks** or **Discover similar tracks**,
    or select two or more tracks for **Create sonic journey**.
 4. Switch to normal playback order and choose **Playback → Foo Sonic → DJ Stretch**
@@ -27,7 +29,7 @@ Outil Windows de recherche musicale par le son pour foobar2000. Le moteur analys
 
 ## Composant foobar2000 64 bits
 
-1. Installez l’archive tout-en-un `foo_sonic-0.10.0-x64.fb2k-component` depuis **Preferences → Components → Install**, puis redémarrez foobar2000. L’archive inclut Python, le modèle et les décodeurs.
+1. Installez l’archive tout-en-un `.fb2k-component` depuis **Preferences → Components → Install**, puis redémarrez foobar2000. L’archive inclut Python, le modèle et les décodeurs.
 2. Sur un nouveau profil, ajoutez vos fichiers dans la médiathèque foobar2000 puis choisissez **Library → Foo Sonic → Index new or changed tracks**. Le premier index sera créé dans `foo_sonic/sonic.sqlite3` sous le profil. Pour reprendre un index existant, **Preferences → Advanced → Tools → Foo Sonic → SQLite index path** accepte son chemin absolu. Une valeur déjà renseignée est réutilisée.
 3. Faites un clic droit sur un titre et choisissez **Foo Sonic → Find 20 similar tracks**. La recherche se fait en arrière-plan et les résultats accessibles s’ouvrent dans une nouvelle playlist, dans l’ordre du score.
 
@@ -44,6 +46,8 @@ Cochez **Auto** et réglez **Maximum added per pair** pour laisser Foo Sonic cho
 Dans **Intermediate track duration**, les champs **Minimum** et **Maximum** filtrent les morceaux ajoutés sur tout le parcours, bornes comprises. Saisissez les durées au format `m:ss` (par exemple `2:30`) ou en secondes. Laissez un champ vide pour désactiver la borne correspondante. **Create playlist** mémorise ces deux champs pour les prochains parcours, y compris après redémarrage. Les titres sélectionnés servent de points de passage quelle que soit leur durée. Foo Sonic utilise en priorité les durées déjà connues de la médiathèque foobar2000 et vérifie au besoin les autres fichiers candidats avec FFprobe. L’index existant est réutilisé.
 
 Pour actualiser l’index, choisissez **Library → Foo Sonic → Index new or changed tracks**. La commande vérifie les fichiers de la médiathèque foobar2000 et réutilise les entrées inchangées de la base configurée. Les fichiers nouveaux ou modifiés sont analysés en arrière-plan, avec quatre analyses en parallèle. Les erreurs déjà enregistrées pour des fichiers inchangés restent en mémoire. Après une annulation, relancez la même commande pour reprendre à partir des lots enregistrés.
+
+Pour indexer un lot, sélectionnez un ou plusieurs titres dans une playlist, puis faites un clic droit et choisissez **Foo Sonic → Index current selection**. La commande traite les fichiers sélectionnés et réutilise les entrées inchangées du même index. Un nouveau profil peut commencer son indexation de cette façon.
 
 Pour compiler l’archive, extrayez le [SDK officiel de foobar2000](https://www.foobar2000.org/SDK) dans un dossier où Visual Studio peut écrire. Avec Visual Studio 2026 et Python 3.12, exécutez `.\native\build.ps1 -Bundled -SdkPath 'C:\chemin\vers\sdk'` depuis le dépôt. Le script vérifie les empreintes des dépendances et produit l’archive et les sources FFmpeg dans `data/native-build`. Sans `-Bundled`, il produit l’archive de développement. Celle-ci utilise **Folder containing foo_sonic** et le moteur préparé par `setup.ps1`. Voir [les notices et sources](docs/distribution.md).
 

@@ -1,9 +1,9 @@
-# Foo Sonic 0.10.0 for Windows x64
+# Foo Sonic 0.10.1 for Windows x64
 
 ## Install and update
 
-1. Download `foo_sonic-0.10.0-x64.fb2k-component` from the
-   [GitHub release](https://github.com/thomasandro/foo_sonic/releases/tag/v0.10.0).
+1. Use the bundled Windows x64 `.fb2k-component` package.
+   Published versions are available on [GitHub Releases](https://github.com/thomasandro/foo_sonic/releases).
 2. In 64-bit foobar2000 on Windows, open **Preferences → Components → Install**
    and select the downloaded file. Apply the change and restart foobar2000.
 3. For a fresh install, add your music to the foobar2000 media library, then
@@ -45,6 +45,9 @@ number of intermediate tracks. This version supports sequential playback.
 
 - **Library → Foo Sonic → Index new or changed tracks** scans the foobar2000
   media library and reuses completed work. Rerun it after adding or replacing files.
+- Select one or more tracks in a playlist, right-click and choose **Foo Sonic →
+  Index current selection** to index a smaller batch. This uses the same index,
+  reuses unchanged entries and can start a new index on a fresh profile.
 - **Library → Foo Sonic → Index status** shows catalogue totals, coverage of the
   current media library and the last error recorded for a listed file. Select
   **Retry failed files** to retry previous errors. Completed batches are kept if
@@ -70,7 +73,7 @@ number of intermediate tracks. This version supports sequential playback.
   `engine/ffmpeg/bin/` are the unmodified LGPL shared members of
   `ffmpeg-n8.1.3-41-ga8029b6528-win64-lgpl-shared-8.1.zip` from the
   [FFmpeg-Builds release](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-11-26-12-56).
-  License texts are in `licenses/`. The companion `foo_sonic-0.10.0-ffmpeg-source.zip`
+  License texts are in `licenses/`. The companion `foo_sonic-0.10.1-ffmpeg-source.zip`
   provides [the upstream FFmpeg revision](https://github.com/FFmpeg/FFmpeg/tree/a8029b6528fecbcb5d99b331cfc76e6467b9bc77)
   and the [build recipes and patches](https://github.com/FFmpeg-Builds/FFmpeg-Builds/tree/d05871a37b5fc80e00714c708edec35c7b9ebfb0).
   The recipes record the sources and build settings of the additional libraries

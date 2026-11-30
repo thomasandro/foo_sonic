@@ -13,7 +13,7 @@
 #include <string_view>
 #include <utility>
 
-DECLARE_COMPONENT_VERSION("Foo Sonic", "0.10.0", "Find similar tracks, build sonic journeys, and connect playback with DJ Stretch.");
+DECLARE_COMPONENT_VERSION("Foo Sonic", "0.10.1", "Find similar tracks, build sonic journeys, and connect playback with DJ Stretch.");
 VALIDATE_COMPONENT_FILENAME("foo_sonic.dll");
 
 namespace {
@@ -26,6 +26,7 @@ constexpr GUID group_id = {0x956b7842, 0xe18c, 0x4d81, {0x94, 0x36, 0x0c, 0x05, 
 constexpr GUID action_id = {0xf35507a4, 0x9baf, 0x4157, {0xb8, 0x24, 0x3a, 0xe1, 0xaa, 0xaa, 0xf2, 0xdc}};
 constexpr GUID journey_action_id = {0x88f44d1a, 0xbdf8, 0x4d96, {0x86, 0x52, 0xbe, 0xc3, 0xb9, 0x0b, 0x54, 0xd8}};
 constexpr GUID discovery_action_id = {0xeba771d6, 0x0629, 0x47db, {0x92, 0x24, 0x35, 0x3f, 0xed, 0x48, 0x80, 0x64}};
+constexpr GUID selection_index_action_id = {0x215cf690, 0x89be, 0x47f0, {0xa3, 0xb7, 0xdc, 0x18, 0x68, 0x4a, 0x72, 0x96}};
 constexpr GUID library_group_id = {0x8ad4baba, 0xe896, 0x4604, {0x88, 0x82, 0xdd, 0xf2, 0x32, 0x4c, 0x53, 0x07}};
 constexpr GUID index_action_id = {0xe891e829, 0x2e9d, 0x4e37, {0xb9, 0x31, 0x89, 0x17, 0xc8, 0xc6, 0xf9, 0xe9}};
 constexpr GUID preferences_id = {0xe3bdc3a8, 0xbc79, 0x4a8e, {0xac, 0xda, 0x73, 0xfb, 0x34, 0x58, 0xf3, 0x11}};
@@ -212,16 +213,19 @@ private:
     std::string error_;
 };
 
+void start_selection_index(metadb_handle_list_cref tracks);
+
 class SonicCommand : public contextmenu_item_simple {
-    enum Command { similar, journey, discovery };
+    enum Command { similar, journey, discovery, index_selection };
 
 public:
     GUID get_parent() override { return group_id; }
-    unsigned get_num_items() override { return 3; }
+    unsigned get_num_items() override { return 4; }
     GUID get_item_guid(unsigned index) override {
         switch (index) {
             case journey: return journey_action_id;
             case discovery: return discovery_action_id;
+            case index_selection: return selection_index_action_id;
             default: return action_id;
         }
     }
@@ -229,6 +233,7 @@ public:
         switch (index) {
             case journey: out = "Create sonic journey"; break;
             case discovery: out = "Discover similar tracks"; break;
+            case index_selection: out = "Index current selection"; break;
             default: out = "Find 20 similar tracks"; break;
         }
     }
@@ -236,6 +241,7 @@ public:
         switch (index) {
             case journey: out = "Arrange the selected tracks and connect them using the Foo Sonic index."; break;
             case discovery: out = "Find up to 20 similar tracks with more variety across artists and albums."; break;
+            case index_selection: out = "Add selected files to the Foo Sonic index and reuse unchanged entries."; break;
             default: out = "Find similar tracks in the Foo Sonic index and open them in a new playlist."; break;
         }
         return true;
@@ -251,6 +257,10 @@ public:
     void context_command(unsigned index, metadb_handle_list_cref tracks, const GUID&) override {
         if (task_active || !valid_selection(index, tracks)) return;
         try {
+            if (index == index_selection) {
+                start_selection_index(tracks);
+                return;
+            }
             titleformat_object::ptr title;
             titleformat_compiler::get()->compile_safe(title, "[%artist% - ]%title%");
             const bool is_journey = index == journey;
@@ -320,6 +330,7 @@ public:
 
 private:
     static bool valid_selection(unsigned index, metadb_handle_list_cref tracks) {
+        if (index == index_selection) return tracks.get_count() > 0;
         if (index == journey ? tracks.get_count() < 2 : tracks.get_count() != 1) return false;
         for (t_size i = 0; i < tracks.get_count(); ++i) {
             if (tracks[i]->get_subsong_index() != 0) return false;
@@ -340,9 +351,8 @@ private:
 
 contextmenu_item_factory_t<SonicCommand> command;
 
-std::size_t write_library_paths(std::ostream& manifest, metadb_handle_list_cref items,
-                                threaded_process_status& status, abort_callback& abort) {
-    status.set_item("Collecting files from the media library");
+std::size_t write_index_paths(std::ostream& manifest, metadb_handle_list_cref items,
+                              threaded_process_status& status, abort_callback& abort) {
     const auto total = items.get_count();
     std::size_t submitted = 0;
     pfc::string8 native;
@@ -360,10 +370,15 @@ std::size_t write_library_paths(std::ostream& manifest, metadb_handle_list_cref 
     return submitted;
 }
 
-class LibraryIndex : public threaded_process_callback {
+class IndexTracks : public threaded_process_callback {
 public:
-    explicit LibraryIndex(Configuration config) : config_(std::move(config)) {
+    explicit IndexTracks(Configuration config) : config_(std::move(config)) {
         library_manager::get()->get_all_items(items_);
+    }
+
+    IndexTracks(Configuration config, metadb_handle_list_cref tracks)
+        : config_(std::move(config)), selection_(true) {
+        items_.add_items(tracks);
     }
 
     bool empty() const { return items_.get_count() == 0; }
@@ -371,7 +386,8 @@ public:
     void run(threaded_process_status& status, abort_callback& abort) override {
         try {
             result_ = sonic::index_library(config_.root, config_.index, [&](std::ostream& manifest) {
-                const auto submitted = write_library_paths(manifest, items_, status, abort);
+                status.set_item(selection_ ? "Collecting selected files" : "Collecting files from the media library");
+                const auto submitted = write_index_paths(manifest, items_, status, abort);
                 skipped_ = items_.get_count() - submitted;
                 return submitted;
             }, [&](std::size_t examined, std::size_t total, std::size_t indexed) {
@@ -399,17 +415,23 @@ public:
             std::to_string(result_.failed) + " errors during this update, " +
             std::to_string(result_.known_errors) + " existing errors, " +
             std::to_string(result_.deferred) + " unavailable or changed during indexing, " +
-            std::to_string(result_.skipped + skipped_) + " unsupported library items.";
-        popup_message::g_show(message.c_str(), "Foo Sonic");
+            std::to_string(result_.skipped + skipped_) + (selection_ ? " unsupported selected items." : " unsupported library items.");
+        popup_message::g_show(message.c_str(), selection_ ? "Foo Sonic - Index current selection" : "Foo Sonic");
     }
 
 private:
     Configuration config_;
     metadb_handle_list items_;
+    bool selection_ = false;
     sonic::IndexSummary result_;
     std::size_t skipped_ = 0;
     std::string error_;
 };
+
+void start_selection_index(metadb_handle_list_cref tracks) {
+    auto callback = fb2k::service_new<IndexTracks>(configuration(), tracks);
+    start_task(callback, threaded_process::flag_show_progress, "Foo Sonic - Indexing selected tracks");
+}
 
 class IndexMaintenance : public threaded_process_callback {
 public:
@@ -432,7 +454,8 @@ public:
             } else {
                 std::size_t skipped = 0;
                 report_ = sonic::read_index_status(config_.root, config_.index, [&](std::ostream& manifest) {
-                    const auto submitted = write_library_paths(manifest, items_, status, abort);
+                    status.set_item("Collecting files from the media library");
+                    const auto submitted = write_index_paths(manifest, items_, status, abort);
                     skipped = items_.get_count() - submitted;
                     status.set_progress(0, 1);
                     status.set_item("Comparing the media library with the index");
@@ -513,7 +536,7 @@ public:
                 open_index_status(configuration());
                 return;
             }
-            auto callback = fb2k::service_new<LibraryIndex>(configuration());
+            auto callback = fb2k::service_new<IndexTracks>(configuration());
             if (callback->empty()) {
                 show_error("The foobar2000 media library is empty.");
                 return;
