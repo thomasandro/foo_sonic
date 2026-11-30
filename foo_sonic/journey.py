@@ -18,6 +18,13 @@ DEFAULT_INTERMEDIATE_TRACKS = 9
 MAX_INTERMEDIATE_TRACKS = 20
 CANDIDATES_PER_STOP = 192
 NO_DURATION_LIMIT = (None, None)
+# Heuristics for this embedding model, expressed as cosine distances.
+AUTO_COMFORT_DISTANCE = 0.065
+AUTO_IMPROVEMENT = 0.20
+
+
+class NoJourneyRoute(ValueError):
+    pass
 
 
 def cache_durations(conn, filename):
@@ -103,7 +110,7 @@ def candidate_layers(conn, start, finish, count, exclude, bounds):
     return layers, fallback
 
 
-def shortest_route(layers, start, finish, excluded):
+def shortest_route(layers, start, finish, excluded, *, smoothest=False):
     if not layers or any(len(ids) == 0 for ids, _, _ in layers):
         return None
     costs = np.zeros(1)
@@ -111,13 +118,19 @@ def shortest_route(layers, start, finish, excluded):
     parents_by_layer = []
     for ids, vectors, scores in layers:
         distances = np.clip(1 - previous @ vectors.T, 0, 2)
-        costs_by_pair = costs[:, None] + distances**1.5
+        if smoothest:
+            costs_by_pair = np.maximum(costs[:, None], distances)
+        else:
+            costs_by_pair = costs[:, None] + distances**1.5
         parents = np.argmin(costs_by_pair, axis=0)
-        costs = costs_by_pair[parents, np.arange(len(ids))] + 0.08 * np.clip(1 - scores, 0, 2)
+        costs = costs_by_pair[parents, np.arange(len(ids))]
+        if not smoothest:
+            costs += 0.08 * np.clip(1 - scores, 0, 2)
         costs[np.isin(ids, list(excluded))] = np.inf
         parents_by_layer.append(parents)
         previous = vectors
-    final_costs = costs + np.clip(1 - previous @ finish, 0, 2)**1.5
+    final_distances = np.clip(1 - previous @ finish, 0, 2)
+    final_costs = np.maximum(costs, final_distances) if smoothest else costs + final_distances**1.5
     choice = int(np.argmin(final_costs))
     if not np.isfinite(final_costs[choice]):
         return None
@@ -159,13 +172,13 @@ def audio_tags(path, ffprobe, probe_duration=False):
     return tags
 
 
-def choose_route(paths, start, finish, source, destination, layers, fallback, bounds, durations):
-    ffprobe = decoder_binary("ffprobe")
+def choose_route(paths, start, finish, source, destination, layers, fallback, bounds, durations,
+                 inspect, *, smoothest=False):
     restrict_duration = bounds != NO_DURATION_LIMIT
     minimum, maximum = bounds
     tags = {}
     with ThreadPoolExecutor(max_workers=4) as workers:
-        endpoints = list(workers.map(lambda path: audio_tags(path, ffprobe), (source, destination)))
+        endpoints = list(workers.map(inspect, (source, destination)))
         if any(endpoint is None for endpoint in endpoints):
             raise ValueError("The departure or arrival file is no longer accessible.")
         for pools in (layers, fallback):
@@ -176,10 +189,11 @@ def choose_route(paths, start, finish, source, destination, layers, fallback, bo
                 route = shortest_route(
                     active_pools, start, finish, unavailable | repeated_artists
                     if require_distinct_artists else unavailable,
+                    smoothest=smoothest,
                 )
                 if route is None and require_distinct_artists and repeated_artists:
                     require_distinct_artists = False
-                    route = shortest_route(active_pools, start, finish, unavailable)
+                    route = shortest_route(active_pools, start, finish, unavailable, smoothest=smoothest)
                 if route is None:
                     # Let a sparse catalogue offer a shorter route past exhausted stops.
                     remaining = [pool for pool in active_pools
@@ -190,7 +204,7 @@ def choose_route(paths, start, finish, source, destination, layers, fallback, bo
                     continue
                 unchecked = [track_id for track_id in route if track_id not in tags]
                 tags.update(zip(unchecked, workers.map(
-                    lambda track_id: audio_tags(paths[track_id], ffprobe, restrict_duration and track_id not in durations),
+                    lambda track_id: inspect(paths[track_id], restrict_duration and track_id not in durations),
                     unchecked,
                 )))
                 used_artists = {record.get("artist") for record in endpoints}
@@ -220,7 +234,53 @@ def choose_route(paths, start, finish, source, destination, layers, fallback, bo
                 unavailable.update(conflicts)
                 repeated_artists.update(artist_conflicts)
     suffix = " within the chosen duration range" if restrict_duration else ""
-    raise ValueError(f"The index does not contain enough accessible tracks{suffix} for a sonic journey.")
+    raise NoJourneyRoute(f"The index does not contain enough accessible tracks{suffix} for a sonic journey.")
+
+
+def auto_route(paths, start, finish, layers, fallback, limit, direct, pick):
+    """Compare route lengths on the same shortlist, without scanning SQLite again."""
+    vectors_by_id = {
+        int(item): vector for pool in (layers, fallback) for ids, vectors, _ in pool
+        for item, vector in zip(ids, vectors)
+    }
+    if not vectors_by_id:
+        return []
+    ids = np.fromiter(vectors_by_id, dtype=np.int64)
+    vectors = np.stack(list(vectors_by_id.values()))
+    direction = finish.astype(np.float64) - start
+    progress = np.einsum("ij,j->i", vectors - start, direction) / (direction @ direction)
+    order = np.lexsort((ids, progress))
+    best, best_distance = [], direct
+    target = max(AUTO_COMFORT_DISTANCE, direct * 0.60)
+
+    def pool(group, fraction):
+        anchor = start + fraction * direction
+        norm = np.linalg.norm(anchor)
+        scores = np.einsum("ij,j->i", vectors[group], anchor / norm if norm else anchor)
+        ranked = np.lexsort((ids[group], -scores))[:CANDIDATES_PER_STOP]
+        selected = group[ranked]
+        return ids[selected], vectors[selected], scores[ranked]
+
+    for count in range(1, min(limit, len(paths)) + 1):
+        fractions = np.arange(1, count + 1) / (count + 1)
+        half_step = 0.5 / (count + 1)
+        stops = [pool(np.flatnonzero((progress >= fraction - half_step) &
+                                      (progress < fraction + half_step)), fraction)
+                 for fraction in fractions]
+        reserve = [pool(group, fraction) for group, fraction in zip(np.array_split(order, count), fractions)]
+        try:
+            route = pick(stops, reserve, smoothest=True)
+        except NoJourneyRoute:
+            continue
+        if len(route) != count:
+            continue
+        chain = np.stack([start, *(vectors_by_id[item] for item in route), finish])
+        worst = float(np.max(np.clip(1 - np.einsum("ij,ij->i", chain[:-1], chain[1:]), 0, 2)))
+        if worst <= direct * (1 - AUTO_IMPROVEMENT) and worst < best_distance:
+            best, best_distance = route, worst
+            if worst <= target:
+                break
+    return best
 
 
 def find_journey(database: Path, source: Path, destination: Path, model: Path) -> list[Path]:
@@ -229,11 +289,16 @@ def find_journey(database: Path, source: Path, destination: Path, model: Path) -
 
 
 def plan_journey(database: Path, tracks: list[Path], gaps: list[int], model: Path, *,
-                 require_full=True, on_segment=None, bounds=NO_DURATION_LIMIT, duration_file=None) -> list[Path]:
+                 require_full=True, on_segment=None, bounds=NO_DURATION_LIMIT, duration_file=None,
+                 auto_max=None) -> list[Path]:
     if not gaps or len(tracks) != len(gaps) + 1:
         raise ValueError("A sonic journey needs at least two tracks and one count per pair.")
     if any(not 0 <= gap <= MAX_INTERMEDIATE_TRACKS for gap in gaps):
         raise ValueError(f"Choose 0 to {MAX_INTERMEDIATE_TRACKS} tracks for each gap.")
+    if auto_max is not None and not 0 <= auto_max <= MAX_INTERMEDIATE_TRACKS:
+        raise ValueError(f"Choose an Auto maximum between 0 and {MAX_INTERMEDIATE_TRACKS}.")
+    if auto_max is not None:
+        gaps = [auto_max] * len(gaps)
     minimum, maximum = bounds
     if ((minimum is not None and (not math.isfinite(minimum) or minimum < 0)) or
             (maximum is not None and (not math.isfinite(maximum) or maximum < 0))):
@@ -247,10 +312,11 @@ def plan_journey(database: Path, tracks: list[Path], gaps: list[int], model: Pat
     if not any(gaps):
         return initial
 
-    return fill_journey(database, seeds, gaps, model, require_full, on_segment, bounds, duration_file)
+    return fill_journey(database, seeds, gaps, model, require_full, on_segment, bounds, duration_file,
+                        auto_max is not None)
 
 
-def fill_journey(database, seeds, gaps, model, require_full, on_segment, bounds, duration_file):
+def fill_journey(database, seeds, gaps, model, require_full, on_segment, bounds, duration_file, automatic):
     @cache
     def embedder():
         return Embedder(model)
@@ -262,12 +328,15 @@ def fill_journey(database, seeds, gaps, model, require_full, on_segment, bounds,
             return np.frombuffer(cached[2], dtype="<f4")
         return embedder().embed(seed.path)
 
+    @cache
+    def ffprobe():
+        return decoder_binary("ffprobe")
+
     result = [seeds[0].path]
     with open_catalog(database) as conn:
         conn.execute("BEGIN")
         restrict_duration = bounds != NO_DURATION_LIMIT
-        if restrict_duration:
-            cache_durations(conn, duration_file)
+        durations_loaded = False
         excluded = set()
         for seed in seeds:
             row = conn.execute("SELECT id FROM tracks WHERE path_key = ?", (seed.key,)).fetchone()
@@ -278,6 +347,13 @@ def fill_journey(database, seeds, gaps, model, require_full, on_segment, bounds,
                 on_segment(segment)
             if count:
                 start, finish = vector(source), vector(destination)
+                direct = float(np.clip(1 - start @ finish, 0, 2))
+                if automatic and direct <= AUTO_COMFORT_DISTANCE:
+                    result.append(destination.path)
+                    continue
+                if restrict_duration and not durations_loaded:
+                    cache_durations(conn, duration_file)
+                    durations_loaded = True
                 layers, fallback = candidate_layers(conn, start, finish, count, excluded, bounds)
                 candidate_ids = {int(item) for pool in (layers, fallback) for ids, _, _ in pool for item in ids}
                 paths, durations = {}, {}
@@ -291,12 +367,20 @@ def fill_journey(database, seeds, gaps, model, require_full, on_segment, bounds,
                     paths[item] = Path(filename)
                     if length is not None:
                         durations[item] = length
+                @cache
+                def inspect(path, probe_duration=False):
+                    return audio_tags(path, ffprobe(), probe_duration)
+
+                def pick(stops, reserve, *, smoothest=False):
+                    return choose_route(paths, start, finish, source.path, destination.path, stops, reserve,
+                                        bounds, durations, inspect, smoothest=smoothest)
+
                 try:
-                    ids = choose_route(paths, start, finish, source.path, destination.path, layers, fallback,
-                                       bounds, durations)
+                    ids = (auto_route(paths, start, finish, layers, fallback, count, direct, pick)
+                           if automatic else pick(layers, fallback))
                 except ValueError as exc:
                     raise ValueError(f"Part {segment + 1} ({source.path.name} to {destination.path.name})\n{exc}") from exc
-                if require_full and len(ids) != count:
+                if require_full and not automatic and len(ids) != count:
                     raise ValueError(
                         f"Part {segment + 1} ({source.path.name} to {destination.path.name}) has "
                         f"only {len(ids)} of {count} requested tracks. Try a smaller number."

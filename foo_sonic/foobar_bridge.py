@@ -34,8 +34,83 @@ def index_library(database: Path, manifest: Path, output: Path, *, create=False)
         print(*(totals[field] for field in fields), skipped, file=summary)
 
 
+def index_status(database: Path, manifest: Path, output: Path) -> None:
+    from contextlib import closing
+    from itertools import batched
+    from .catalog import AUDIO_EXTENSIONS, open_catalog, path_key
+
+    skipped = 0
+
+    def library_keys(stream):
+        nonlocal skipped
+        for line in stream:
+            path = Path(line.rstrip("\n"))
+            if not path.is_absolute() or path.suffix.lower() not in AUDIO_EXTENSIONS:
+                skipped += 1
+                continue
+            yield path_key(path),
+
+    exists = database.is_file()
+    connection = open_catalog(database) if exists else closing(sqlite3.connect(":memory:"))
+    with connection as conn, manifest.open(encoding="utf-8-sig") as stream:
+        conn.execute("BEGIN")
+        conn.execute("CREATE TEMP TABLE library_paths (key TEXT PRIMARY KEY) WITHOUT ROWID")
+        for batch in batched(library_keys(stream), 4096):
+            conn.executemany("INSERT OR IGNORE INTO library_paths VALUES (?)", batch)
+        if exists:
+            # Count and list within the same snapshot while other batches may be committed.
+            indexed, failed = conn.execute("SELECT count(embedding), count(error) FROM tracks").fetchone()
+            library_indexed, library_failed, pending = conn.execute("""
+                SELECT count(t.id) - count(t.error), count(t.error), count(*) - count(t.id)
+                FROM library_paths l LEFT JOIN tracks t ON t.path_key = l.key
+            """).fetchone()
+            errors = conn.execute(
+                "SELECT path, error FROM tracks WHERE error IS NOT NULL ORDER BY id LIMIT 500"
+            ).fetchall()
+        else:
+            indexed = failed = library_indexed = library_failed = 0
+            pending, = conn.execute("SELECT count(*) FROM library_paths").fetchone()
+            errors = []
+
+    with output.open("x", encoding="utf-8", newline="\n") as summary:
+        print(int(exists), indexed, failed, library_indexed, library_failed, pending, skipped, len(errors),
+              file=summary)
+        for filename, reason in errors:
+            path = Path(filename)
+            try:
+                available = path.is_file()
+            except OSError:
+                available = False
+            # A single line per error keeps this protocol independent of the original decoder log format.
+            safe_path = filename.replace("\t", " ").replace("\n", " ").replace("\r", " ")
+            safe_reason = " ".join(reason.split())
+            print(int(available), safe_path, safe_reason, sep="\t", file=summary)
+
+
+def retry_failed(database: Path, output: Path) -> None:
+    from .audio import Embedder
+    from .catalog import index_paths, open_catalog
+
+    with open_catalog(database, write=True, create=False) as conn:
+        conn.execute("CREATE TEMP TABLE retry_queue AS SELECT path FROM tracks WHERE error IS NOT NULL")
+        total, = conn.execute("SELECT count(*) FROM retry_queue").fetchone()
+        print("Retry progress", total, 0, 0, flush=True)
+        indexed = failed = deferred = unchanged = 0
+        if total:
+            paths = (Path(path) for path, in conn.execute("SELECT path FROM retry_queue"))
+            stats = index_paths(
+                conn, paths, Embedder(Path("data/musicnn_embedding.onnx")), workers=4, retry_errors=True,
+                only_errors=True, on_progress=lambda examined, indexed: print(
+                    "Retry progress", total, examined, indexed, flush=True
+                ),
+            )
+            indexed, failed, deferred, unchanged = (stats[key] for key in ("indexed", "failed", "deferred", "unchanged"))
+    with output.open("x", encoding="ascii") as summary:
+        print(total, indexed, failed, deferred, unchanged, file=summary)
+
+
 def journey_plan(database: Path, manifest: Path, model: Path, *,
-                 minimum=None, maximum=None, duration_file=None) -> list[Path]:
+                 minimum=None, maximum=None, duration_file=None, auto_max=None) -> list[Path]:
     from .journey import plan_journey
 
     tracks, counts = [], []
@@ -51,7 +126,7 @@ def journey_plan(database: Path, manifest: Path, model: Path, *,
     return plan_journey(
         database, tracks, counts[:-1], model,
         on_segment=lambda done: print("Journey segment", done, flush=True),
-        bounds=(minimum, maximum), duration_file=duration_file,
+        bounds=(minimum, maximum), duration_file=duration_file, auto_max=auto_max,
     )
 
 
@@ -59,21 +134,31 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--index", action="store_true")
+    action.add_argument("--index-status", action="store_true")
+    action.add_argument("--retry-failed", action="store_true")
     action.add_argument("--journey", type=Path, metavar="DESTINATION")
     action.add_argument("--journey-plan", action="store_true")
+    action.add_argument("--discover", action="store_true")
     parser.add_argument("--create-index", action="store_true")
     parser.add_argument("--min-duration", type=int)
     parser.add_argument("--max-duration", type=int)
     parser.add_argument("--duration-metadata", type=Path)
+    parser.add_argument("--auto-max", type=int)
     parser.add_argument("database", type=Path)
     parser.add_argument("input", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("log", type=Path)
     args = parser.parse_args()
+    if args.auto_max is not None and not args.journey_plan:
+        parser.error("--auto-max requires --journey-plan")
     with args.log.open("w", encoding="utf-8") as log, redirect_stdout(log), redirect_stderr(log):
         try:
             if args.index:
                 index_library(args.database, args.input, args.output, create=args.create_index)
+            elif args.index_status:
+                index_status(args.database, args.input, args.output)
+            elif args.retry_failed:
+                retry_failed(args.database, args.output)
             elif args.journey or args.journey_plan:
                 from .audio import TrackError
                 from .catalog import write_playlist
@@ -83,7 +168,8 @@ def main() -> None:
                     model = Path("data/musicnn_embedding.onnx")
                     if args.journey_plan:
                         tracks = journey_plan(args.database, args.input, model, minimum=args.min_duration,
-                                              maximum=args.max_duration, duration_file=args.duration_metadata)
+                                              maximum=args.max_duration, duration_file=args.duration_metadata,
+                                              auto_max=args.auto_max)
                     else:
                         tracks = find_journey(args.database, args.input, args.journey, model)
                     write_playlist(args.output, map(str, tracks))
@@ -94,6 +180,8 @@ def main() -> None:
                 sys.argv[1:] = [
                     "--db", str(args.database), "similar", str(args.input), "--m3u8", str(args.output),
                 ]
+                if args.discover:
+                    sys.argv.append("--discover")
                 runpy.run_module("foo_sonic", run_name="__main__", alter_sys=True)
         except Exception:
             traceback.print_exc()

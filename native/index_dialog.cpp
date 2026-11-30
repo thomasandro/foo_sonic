@@ -1,0 +1,169 @@
+#include <foobar2000/SDK/foobar2000.h>
+#include <foobar2000/SDK/coreDarkMode.h>
+
+#include "index_dialog.h"
+#include "resource.h"
+
+#include <exception>
+#include <stdexcept>
+
+namespace sonic {
+namespace {
+
+constexpr UINT load_status_message = WM_APP + 1;
+
+struct DialogState {
+    const std::filesystem::path& database;
+    const LoadIndexStatus& load;
+    const RetryIndex& retry;
+    fb2k::CCoreDarkModeHooks theme;
+    modal_dialog_scope modal;
+    std::optional<IndexStatus> status;
+    std::exception_ptr error;
+    bool busy = false;
+};
+
+void show_error(HWND window, const char* message) {
+    const auto text = pfc::stringcvt::string_wide_from_utf8(message);
+    MessageBoxW(window, text.get_ptr(), L"Foo Sonic", MB_OK | MB_ICONERROR);
+}
+
+void set_busy(HWND window, DialogState& state, bool busy) {
+    state.busy = busy;
+    EnableWindow(GetDlgItem(window, IDC_INDEX_REFRESH), !busy);
+    EnableWindow(GetDlgItem(window, IDC_INDEX_RETRY), !busy && state.status && state.status->failed > 0);
+    EnableWindow(GetDlgItem(window, IDCANCEL), !busy);
+}
+
+void show_selected_error(HWND window, const DialogState& state) {
+    const auto selected = SendDlgItemMessageW(window, IDC_INDEX_ERRORS, LB_GETCURSEL, 0, 0);
+    if (!state.status || selected == LB_ERR || static_cast<std::size_t>(selected) >= state.status->errors.size()) {
+        SetDlgItemTextW(window, IDC_INDEX_ERROR_DETAIL, L"");
+        return;
+    }
+    const auto& error = state.status->errors[selected];
+    std::string detail = error.path + "\r\n";
+    if (!error.available) detail += "The file is currently unavailable. Last recorded error follows.\r\n";
+    detail += error.reason;
+    const auto text = pfc::stringcvt::string_wide_from_utf8(detail.c_str());
+    SetDlgItemTextW(window, IDC_INDEX_ERROR_DETAIL, text.get_ptr());
+    SendDlgItemMessageW(window, IDC_INDEX_ERROR_DETAIL, EM_SETSEL, 0, 0);
+    SendDlgItemMessageW(window, IDC_INDEX_ERROR_DETAIL, EM_SCROLLCARET, 0, 0);
+}
+
+void display_status(HWND window, const DialogState& state) {
+    SendDlgItemMessageW(window, IDC_INDEX_ERRORS, LB_RESETCONTENT, 0, 0);
+    if (state.status) {
+        const auto& report = *state.status;
+        auto catalogue = std::to_wstring(report.indexed) + L" indexed, " + std::to_wstring(report.failed) + L" failed";
+        if (!report.exists) catalogue = L"No index found at this path";
+        SetDlgItemTextW(window, IDC_INDEX_CATALOGUE, catalogue.c_str());
+        const auto library = std::to_wstring(report.library_indexed) + L" indexed, " +
+            std::to_wstring(report.library_failed) + L" failed, " + std::to_wstring(report.pending) +
+            L" not yet in index, " + std::to_wstring(report.unsupported) + L" unsupported";
+        SetDlgItemTextW(window, IDC_INDEX_LIBRARY, library.c_str());
+
+        std::size_t unavailable = 0;
+        for (const auto& error : report.errors) {
+            unavailable += !error.available;
+            const auto filename = utf8_path(error.path).filename().wstring();
+            const auto label = (error.available ? L"" : L"[Unavailable] ") + filename;
+            SendDlgItemMessageW(window, IDC_INDEX_ERRORS, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+        }
+        const auto shown = report.errors.empty() ? L"No files with recorded errors" :
+            std::to_wstring(report.errors.size()) + L" of " + std::to_wstring(report.failed) +
+                L" errors shown, " + std::to_wstring(unavailable) + L" unavailable among those shown";
+        SetDlgItemTextW(window, IDC_INDEX_LIST_HEADING, shown.c_str());
+        if (!report.errors.empty()) SendDlgItemMessageW(window, IDC_INDEX_ERRORS, LB_SETCURSEL, 0, 0);
+    } else {
+        SetDlgItemTextW(window, IDC_INDEX_CATALOGUE, L"Status not loaded");
+        SetDlgItemTextW(window, IDC_INDEX_LIBRARY, L"");
+        SetDlgItemTextW(window, IDC_INDEX_LIST_HEADING, L"");
+    }
+    show_selected_error(window, state);
+}
+
+void refresh_status(HWND window, DialogState& state) {
+    state.status.reset();
+    try {
+        state.status = state.load(window);
+        display_status(window, state);
+    } catch (const std::exception& error) {
+        state.status.reset();
+        display_status(window, state);
+        show_error(window, error.what());
+    }
+}
+
+void retry_errors(HWND window, DialogState& state) {
+    std::wstring message;
+    try {
+        if (const auto summary = state.retry(window)) {
+            message = std::to_wstring(summary->recovered) + L" recovered, " +
+                std::to_wstring(summary->failed) + L" still failing, " +
+                std::to_wstring(summary->deferred) + L" unavailable or changed";
+            if (summary->unchanged) message += L", " + std::to_wstring(summary->unchanged) + L" already handled";
+        } else {
+            message = L"Retry stopped. Completed batches were kept.";
+        }
+    } catch (const std::exception& error) {
+        show_error(window, error.what());
+        message = L"Retry interrupted. Completed batches were kept.";
+    }
+    SetDlgItemTextW(window, IDC_INDEX_RETRY_RESULT, message.c_str());
+    refresh_status(window, state);
+}
+
+INT_PTR CALLBACK dialog_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    auto* state = reinterpret_cast<DialogState*>(GetWindowLongPtrW(window, DWLP_USER));
+    if (message == WM_INITDIALOG) {
+        state = reinterpret_cast<DialogState*>(lparam);
+        SetWindowLongPtrW(window, DWLP_USER, reinterpret_cast<LONG_PTR>(state));
+        try {
+            state->modal.initialize(window);
+            state->theme.AddDialogWithControls(window);
+            SetDlgItemTextW(window, IDC_INDEX_PATH, state->database.c_str());
+            SendDlgItemMessageW(window, IDC_INDEX_PATH, EM_SETSEL, 0, 0);
+            set_busy(window, *state, false);
+            PostMessageW(window, load_status_message, 0, 0);
+        } catch (...) {
+            state->error = std::current_exception();
+            EndDialog(window, IDCANCEL);
+        }
+        return TRUE;
+    }
+    if (!state) return FALSE;
+    const auto command = LOWORD(wparam);
+    if (message == WM_CLOSE || (message == WM_COMMAND && command == IDCANCEL)) {
+        if (!state->busy) EndDialog(window, IDCANCEL);
+        return TRUE;
+    }
+    if (state->busy) return FALSE;
+    if (message == WM_COMMAND && command == IDC_INDEX_ERRORS && HIWORD(wparam) == LBN_SELCHANGE) {
+        show_selected_error(window, *state);
+        return TRUE;
+    }
+    const bool refresh = message == load_status_message || (message == WM_COMMAND && command == IDC_INDEX_REFRESH);
+    const bool retry = message == WM_COMMAND && command == IDC_INDEX_RETRY && state->status && state->status->failed > 0;
+    if (!refresh && !retry) return FALSE;
+    set_busy(window, *state, true);
+    if (retry) retry_errors(window, *state);
+    else refresh_status(window, *state);
+    set_busy(window, *state, false);
+    return TRUE;
+}
+
+}
+
+void show_index_status(const std::filesystem::path& database, const LoadIndexStatus& load, const RetryIndex& retry) {
+    if (!ModalDialogPrologue()) return;
+    DialogState state{database, load, retry};
+    const auto result = DialogBoxParamW(core_api::get_my_instance(), MAKEINTRESOURCEW(IDD_INDEX_STATUS),
+        core_api::get_main_window(), dialog_proc, reinterpret_cast<LPARAM>(&state));
+    if (state.error) std::rethrow_exception(state.error);
+    if (result == -1) {
+        throw std::runtime_error("Could not open the index status dialog.");
+    }
+}
+
+}

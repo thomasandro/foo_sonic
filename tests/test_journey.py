@@ -100,3 +100,32 @@ class JourneyTests(unittest.TestCase):
             plan_journey(self.database, [first, last], [0], Path(), bounds=(80, 70))
         with self.assertRaisesRegex(ValueError, "non-negative"):
             plan_journey(self.database, [first, last], [0], Path(), bounds=(-1, None))
+
+    def test_auto_keeps_a_close_pair_direct(self):
+        first, second, *_ = self.indexed_tracks(8)
+        with patch("foo_sonic.journey.candidate_layers") as shortlist:
+            result = plan_journey(self.database, [first, second], [9], Path(), auto_max=20)
+        self.assertEqual(result, [first, second])
+        shortlist.assert_not_called()
+
+    def test_auto_honors_each_gap_cap_and_duration_range(self):
+        files = self.indexed_tracks(13)
+        stops = [files[0], files[1], files[-1]]
+        duration_file = self.database.with_name("durations.txt")
+        duration_file.write_text(
+            "".join(f"{40 if track == files[6] else 80}\t{track}\n" for track in files),
+            encoding="utf-8",
+        )
+        manifest = self.database.with_name("manifest.txt")
+        manifest.write_text("".join(f"0\t{track}\n" for track in stops), encoding="utf-8")
+        self.assertEqual(journey_plan(self.database, manifest, Path(), auto_max=0), stops)
+        self.assertEqual(
+            journey_plan(self.database, manifest, Path(), auto_max=1, maximum=60, duration_file=duration_file),
+            [files[0], files[1], files[6], files[-1]],
+        )
+        self.assertEqual(
+            journey_plan(self.database, manifest, Path(), auto_max=5, maximum=30, duration_file=duration_file),
+            stops,
+        )
+        with self.assertRaisesRegex(ValueError, "Auto maximum"):
+            journey_plan(self.database, manifest, Path(), auto_max=21)

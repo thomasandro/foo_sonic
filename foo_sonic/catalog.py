@@ -135,7 +135,7 @@ def analyze(embedder: Embedder, track: Track):
     return track, vector, None
 
 
-def save_results(conn: sqlite3.Connection, results) -> tuple[int, int, int]:
+def save_results(conn: sqlite3.Connection, results, *, only_errors=False) -> tuple[int, int, int]:
     saved = failed = deferred = 0
     with conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -150,15 +150,21 @@ def save_results(conn: sqlite3.Connection, results) -> tuple[int, int, int]:
                 log(f"Changed during indexing, will retry: {track.path}")
                 deferred += 1
                 continue
-            cursor = conn.execute("""
-                INSERT INTO tracks (path_key, path, mtime_ns, size, embedding, error)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT (path_key) DO UPDATE SET
-                    path = excluded.path, mtime_ns = excluded.mtime_ns, size = excluded.size,
-                    embedding = excluded.embedding, error = excluded.error
-                WHERE tracks.mtime_ns <> excluded.mtime_ns OR tracks.size <> excluded.size
-                    OR tracks.embedding IS NULL
-            """, (track.key, str(track.path), track.mtime_ns, track.size, vector, error))
+            if only_errors:
+                cursor = conn.execute("""
+                    UPDATE tracks SET path = ?, mtime_ns = ?, size = ?, embedding = ?, error = ?
+                    WHERE path_key = ? AND error IS NOT NULL
+                """, (str(track.path), track.mtime_ns, track.size, vector, error, track.key))
+            else:
+                cursor = conn.execute("""
+                    INSERT INTO tracks (path_key, path, mtime_ns, size, embedding, error)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (path_key) DO UPDATE SET
+                        path = excluded.path, mtime_ns = excluded.mtime_ns, size = excluded.size,
+                        embedding = excluded.embedding, error = excluded.error
+                    WHERE tracks.mtime_ns <> excluded.mtime_ns OR tracks.size <> excluded.size
+                        OR tracks.embedding IS NULL
+                """, (track.key, str(track.path), track.mtime_ns, track.size, vector, error))
             if cursor.rowcount == 0:
                 deferred += 1
             elif error is None:
@@ -186,7 +192,7 @@ def index(
 
 def index_paths(
     conn: sqlite3.Connection, paths: Iterable[Path], embedder: Embedder, workers: int,
-    retry_errors: bool,
+    retry_errors: bool, *, only_errors=False, on_progress=None,
 ) -> dict:
     stats = {
         "examined": 0, "indexed": 0, "failed": 0, "unchanged": 0,
@@ -206,7 +212,7 @@ def index_paths(
                     stats["deferred"] += 1
                     continue
                 row = lookup(conn, track.key)
-                if track.key in pending:
+                if track.key in pending or (only_errors and (row is None or row[3] is None)):
                     stats["unchanged"] += 1
                     continue
                 if row and row[:2] == (track.mtime_ns, track.size):
@@ -223,12 +229,14 @@ def index_paths(
                 pool.shutdown(wait=False, cancel_futures=True)
                 raise
             if results:
-                saved, failed, deferred = save_results(conn, results)
+                saved, failed, deferred = save_results(conn, results, only_errors=only_errors)
                 stats["indexed"] += saved
                 stats["failed"] += failed
                 stats["deferred"] += deferred
             if monotonic() - last_report >= 5:
                 log(f'{stats["examined"]} examined, {stats["indexed"]} indexed, {stats["failed"]} failed')
+                if on_progress is not None:
+                    on_progress(stats["examined"], stats["indexed"])
                 last_report = monotonic()
     return {**stats, "seconds": round(monotonic() - started, 3)}
 

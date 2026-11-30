@@ -1,20 +1,45 @@
 # foo_sonic
 
-**English quick start.** Foo Sonic is a local audio similarity component for
-foobar2000 on Windows x64. Install the bundled `.fb2k-component`, index your
-media library from **Library → Foo Sonic → Index new or changed tracks**, then
-right-click one track for its 20 nearest neighbors or select two or more tracks for
-a sonic journey. For installation details, see the [English guide](docs/distribution.md).
+Foo Sonic is an open-source, local audio similarity component for foobar2000
+on Windows x64. It analyzes your music library and uses the resulting index for
+similar tracks, sonic journeys and DJ Stretch.
+
+## English quick start
+
+1. Download the Windows x64 `.fb2k-component` from [GitHub Releases](https://github.com/thomasandro/foo_sonic/releases).
+   Open **Preferences → Components → Install**, choose the file, then restart foobar2000.
+   The bundle includes Python, FFmpeg, FFprobe and the audio model.
+2. Add your music to the foobar2000 media library, then choose
+   **Library → Foo Sonic → Index new or changed tracks**. If you already use Foo
+   Sonic, the same index works with the new version.
+3. Right-click one track for **Find 20 similar tracks** or **Discover similar tracks**,
+   or select two or more tracks for **Create sonic journey**.
+4. Switch to normal playback order and choose **Playback → Foo Sonic → DJ Stretch**
+   during playback. By default, it queues three tracks between the current track and the next.
+   Change that number in **Preferences → Advanced → Tools → Foo Sonic**.
+
+See the [English installation and user guide](docs/distribution.md) for the
+full menu paths, index maintenance and third-party notices.
+
+## Guide en français
 
 Outil Windows de recherche musicale par le son pour foobar2000. Le moteur analyse les fichiers audio localement, calcule un vecteur par titre et retrouve les **20 voisins les plus proches** du morceau de référence. Il s’utilise depuis le menu contextuel de foobar2000 64 bits ou en ligne de commande, sans Plex ni Last.fm.
 
 ## Composant foobar2000 64 bits
 
-1. Installez l’archive tout-en-un `foo_sonic-0.6.0-x64.fb2k-component` depuis **Preferences → Components → Install**, puis redémarrez foobar2000. L’archive inclut Python, le modèle et les décodeurs.
+1. Installez l’archive tout-en-un `foo_sonic-0.10.0-x64.fb2k-component` depuis **Preferences → Components → Install**, puis redémarrez foobar2000. L’archive inclut Python, le modèle et les décodeurs.
 2. Sur un nouveau profil, ajoutez vos fichiers dans la médiathèque foobar2000 puis choisissez **Library → Foo Sonic → Index new or changed tracks**. Le premier index sera créé dans `foo_sonic/sonic.sqlite3` sous le profil. Pour reprendre un index existant, **Preferences → Advanced → Tools → Foo Sonic → SQLite index path** accepte son chemin absolu. Une valeur déjà renseignée est réutilisée.
 3. Faites un clic droit sur un titre et choisissez **Foo Sonic → Find 20 similar tracks**. La recherche se fait en arrière-plan et les résultats accessibles s’ouvrent dans une nouvelle playlist, dans l’ordre du score.
 
+**Foo Sonic → Discover similar tracks** propose jusqu’à 20 voisins plus variés à partir du même index. Parmi les 200 voisins les plus proches, le mode garde au plus deux pistes par artiste et une par album lorsque les tags sont renseignés. Il écarte les copies identifiées d’un même enregistrement, y compris celles du titre de départ. Une version live ou un remix peut rester éligible. La playlist peut contenir moins de 20 titres si trop peu de voisins respectent ces critères. La même recherche est disponible en ligne de commande avec `similar --discover`.
+
+**Library → Foo Sonic → Index status** affiche le chemin de l’index, ses totaux et la couverture de la médiathèque foobar2000. La ligne **not yet in index** compte les fichiers absents du catalogue. Les modifications de fichiers déjà connus sont vérifiées lors de l’indexation. Sélectionnez une ligne dans la liste des erreurs pour voir le chemin et le dernier message du décodeur. La vue affiche jusqu’à 500 erreurs et signale les chemins indisponibles parmi celles affichées. **Retry failed files** retente toutes les erreurs du catalogue avec quatre tâches en parallèle, affiche la progression, puis actualise la vue. Si vous arrêtez le traitement, les lots terminés restent enregistrés.
+
+**Playback → Foo Sonic → DJ Stretch** active les transitions pendant la lecture, en ordre normal. Foo Sonic prépare en arrière-plan un parcours entre le titre en cours et le suivant, puis utilise la file d’attente pour jouer les intermédiaires et reprendre la playlist au titre suivant. La playlist d’origine reste intacte. Réglez **Preferences → Advanced → Tools → Foo Sonic → DJ Stretch tracks per transition** sur 0 à 20 (3 par défaut). Le DJ laisse la priorité à la file manuelle et laisse la lecture suivre son cours si le calcul arrive trop tard ou ne trouve pas le nombre de titres demandé.
+
 Pour créer un parcours, sélectionnez au moins deux titres dans une playlist, puis choisissez **Foo Sonic → Create sonic journey** dans le menu contextuel. Dans le dialogue, **Move up** et **Move down** changent l’ordre de lecture. Sélectionnez une ligne et réglez **Tracks to next** sur 0 à 20 (9 par défaut). Le nombre s’applique au passage vers la ligne suivante. **Apply to all gaps** applique cette valeur à toutes les paires. Choisissez 0 pour enchaîner deux titres directement. **Create playlist** lance le calcul en arrière-plan et affiche la progression par paire. Si l’index manque de titres intermédiaires, Foo Sonic indique la paire concernée pour que vous puissiez réduire le nombre demandé.
+
+Cochez **Auto** et réglez **Maximum added per pair** pour laisser Foo Sonic choisir de 0 à 20 intermédiaires par paire, dans la limite indiquée. Auto garde l’enchaînement direct quand les morceaux sont déjà proches ou que les intermédiaires disponibles améliorent trop peu la transition la plus abrupte. **Preview route** affiche l’ordre de lecture et le nombre de pistes ajoutées. **Create playlist** reprend cet aperçu si les réglages et l’ordre des étapes sont identiques. Le mode Auto utilise le même index et respecte la fourchette de durée des morceaux intermédiaires.
 
 Dans **Intermediate track duration**, les champs **Minimum** et **Maximum** filtrent les morceaux ajoutés sur tout le parcours, bornes comprises. Saisissez les durées au format `m:ss` (par exemple `2:30`) ou en secondes. Laissez un champ vide pour désactiver la borne correspondante. **Create playlist** mémorise ces deux champs pour les prochains parcours, y compris après redémarrage. Les titres sélectionnés servent de points de passage quelle que soit leur durée. Foo Sonic utilise en priorité les durées déjà connues de la médiathèque foobar2000 et vérifie au besoin les autres fichiers candidats avec FFprobe. L’index existant est réutilisé.
 
@@ -52,7 +77,7 @@ Le coût principal est le premier décodage de la collection. Mesurez le débit 
 ## Tests
 
 ```powershell
-& $sonic -m unittest discover -v
+& $sonic -m unittest discover -s tests -v
 & $sonic -m tests.benchmark --tracks 400000
 ```
 

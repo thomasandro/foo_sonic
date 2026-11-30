@@ -1,0 +1,86 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+from foo_sonic.audio import DIMENSIONS, TrackError
+from foo_sonic.catalog import Track, lookup, open_catalog, save_results
+from foo_sonic.foobar_bridge import index_status, retry_failed
+
+
+class IndexMaintenanceTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.database = self.root / "index.sqlite3"
+        self.vector = np.ones(DIMENSIONS, dtype="<f4")
+
+    def track(self, name):
+        path = self.root / name
+        path.write_bytes(b"audio")
+        return Track.read(path)
+
+    def test_status_matches_unique_library_paths_and_lists_available_errors(self):
+        indexed = self.track("déjà.wav")
+        unavailable = self.track("unavailable.wav")
+        failed = self.track("failed.wav")
+        pending = self.track("pending.wav")
+        with open_catalog(self.database, write=True) as conn:
+            save_results(conn, [(indexed, self.vector.tobytes(), None),
+                                (unavailable, None, "bad\tmetadata\ninvalid"),
+                                (failed, None, "failed to decode")])
+        unavailable.path.unlink()
+        manifest = self.root / "library.txt"
+        manifest.write_text(f"{indexed.path}\n{failed.path}\n{pending.path}\n{pending.path}\nstream.url\n",
+                            encoding="utf-8")
+        output = self.root / "status.txt"
+        index_status(self.database, manifest, output)
+        self.assertEqual(output.read_text(encoding="utf-8").splitlines(), [
+            "1 1 2 1 1 1 1 2",
+            f"0\t{unavailable.path}\tbad metadata invalid",
+            f"1\t{failed.path}\tfailed to decode",
+        ])
+        missing_db = self.root / "missing.sqlite3"
+        empty = self.root / "empty.txt"
+        index_status(missing_db, manifest, empty)
+        self.assertEqual(empty.read_text(encoding="utf-8").splitlines(), ["0 0 0 0 0 3 1 0"])
+        self.assertFalse(missing_db.exists())
+
+    def test_retry_targets_errors_preserves_successes_and_leaves_missing_paths_for_later(self):
+        healthy, repaired, failed, unavailable = (self.track(f"{name}.wav")
+                                                   for name in ("healthy", "repaired", "failed", "unavailable"))
+        with open_catalog(self.database, write=True) as conn:
+            save_results(conn, [(healthy, self.vector.tobytes(), None),
+                                (repaired, None, "old error"), (failed, None, "old error"),
+                                (unavailable, None, "old error")])
+        unavailable.path.unlink()
+        healthy.path.write_bytes(b"changed after indexing")
+
+        def embed(path):
+            if path == failed.path:
+                raise TrackError("new decoder error")
+            return self.vector
+
+        output = self.root / "retry.txt"
+        with patch("foo_sonic.audio.Embedder") as model:
+            model.return_value.embed.side_effect = embed
+            retry_failed(self.database, output)
+            self.assertCountEqual([call.args[0] for call in model.return_value.embed.call_args_list],
+                                  [repaired.path, failed.path])
+        self.assertEqual(output.read_text(encoding="ascii").strip(), "3 1 1 1 0")
+        with open_catalog(self.database) as conn:
+            self.assertEqual(lookup(conn, healthy.key), (healthy.mtime_ns, healthy.size, self.vector.tobytes(), None))
+            self.assertIsNone(lookup(conn, repaired.key)[3])
+            self.assertEqual(lookup(conn, failed.key)[3], "new decoder error")
+            self.assertEqual(lookup(conn, unavailable.key)[3], "old error")
+
+    def test_retry_cannot_replace_a_concurrently_recovered_row_or_add_a_new_one(self):
+        repaired, unrelated = self.track("recovered.wav"), self.track("other.wav")
+        with open_catalog(self.database, write=True) as conn:
+            save_results(conn, [(repaired, self.vector.tobytes(), None)])
+            repaired.path.write_bytes(b"changed")
+            self.assertEqual(save_results(conn, [(Track.read(repaired.path), None, "late result"),
+                                                 (unrelated, None, "out of scope")], only_errors=True), (0, 0, 2))
+            self.assertIsNone(lookup(conn, repaired.key)[3])
+            self.assertIsNone(lookup(conn, unrelated.key))

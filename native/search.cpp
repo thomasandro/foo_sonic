@@ -208,6 +208,15 @@ fs::path backend_python(const fs::path& root, const fs::path& database, bool cre
     return python;
 }
 
+std::size_t write_manifest(const fs::path& path, const WriteLibraryPaths& write_paths) {
+    std::ofstream manifest(path, std::ios::binary);
+    if (!manifest) throw std::runtime_error("Could not write the list of library files.");
+    const auto submitted = write_paths(manifest);
+    manifest.close();
+    if (!manifest) throw std::runtime_error("Could not save the list of library files.");
+    return submitted;
+}
+
 }
 
 fs::path utf8_path(const std::string& path) {
@@ -221,13 +230,16 @@ std::vector<std::string> find_neighbors(const SearchRequest& request,
         throw std::runtime_error("The selected track is not an accessible file.");
     }
     BackendFiles files(L"neighbors.m3u8");
-    run_backend(python, request.root, request.database, request.seed, files, "Search", guard);
+    std::vector<std::wstring> options;
+    if (request.discovery) options.emplace_back(L"--discover");
+    run_backend(python, request.root, request.database, request.seed, files,
+                request.discovery ? "Discovery" : "Search", guard, options);
     return read_playlist(files.output, 20);
 }
 
 std::vector<std::string> find_journey(const fs::path& root, const fs::path& database,
                                     const std::vector<JourneyStop>& stops,
-                                    const DurationRange& durations,
+                                    const JourneyOptions& settings,
                                     const std::function<void(std::ostream&)>& write_durations,
                                     const std::function<void(std::size_t, std::size_t)>& progress,
                                     const std::function<void()>& guard) {
@@ -236,10 +248,14 @@ std::vector<std::string> find_journey(const fs::path& root, const fs::path& data
         stops.size() > (std::numeric_limits<std::size_t>::max)() / (max_intermediate_tracks + 1)) {
         throw std::runtime_error("Select at least two different tracks for a sonic journey.");
     }
+    if (settings.auto_max && *settings.auto_max > max_intermediate_tracks) {
+        throw std::runtime_error("Invalid Auto maximum.");
+    }
     BackendFiles files(L"journey.m3u8");
     std::ofstream manifest(files.manifest, std::ios::binary);
     std::size_t expected = stops.size();
-    for (const auto& stop : stops) {
+    for (std::size_t i = 0; i < stops.size(); ++i) {
+        const auto& stop = stops[i];
         guard();
         if (stop.tracks_after > max_intermediate_tracks) {
             throw std::runtime_error("Invalid number of tracks between journey stops.");
@@ -250,12 +266,17 @@ std::vector<std::string> find_journey(const fs::path& root, const fs::path& data
             throw std::runtime_error("All selected tracks must be accessible audio files.");
         }
         manifest << stop.tracks_after << '\t' << reinterpret_cast<const char*>(path.c_str()) << '\n';
-        expected += stop.tracks_after;
+        if (i + 1 < stops.size()) expected += settings.auto_max.value_or(stop.tracks_after);
     }
     manifest.close();
     if (!manifest) throw std::runtime_error("Could not save the sonic journey plan.");
 
     std::vector<std::wstring> options{L"--journey-plan"};
+    if (settings.auto_max) {
+        options.emplace_back(L"--auto-max");
+        options.push_back(std::to_wstring(*settings.auto_max));
+    }
+    const auto& durations = settings.durations;
     if (expected > stops.size() && durations.active()) {
         if (durations.minimum) {
             options.emplace_back(L"--min-duration");
@@ -290,32 +311,38 @@ std::vector<std::string> find_journey(const fs::path& root, const fs::path& data
     }, options);
 
     auto result = read_playlist(files.output, expected);
-    if (result.size() != expected) {
+    if (result.size() < stops.size() || (!settings.auto_max && result.size() != expected)) {
         throw std::runtime_error("The backend returned an incomplete sonic journey.");
     }
     std::size_t position = 0;
-    for (const auto& stop : stops) {
+    for (std::size_t i = 0; i < stops.size(); ++i) {
         guard();
-        if (!fs::equivalent(utf8_path(result[position]), stop.path)) {
+        if (position >= result.size() || !fs::equivalent(utf8_path(result[position]), stops[i].path)) {
             throw std::runtime_error("The backend changed the order of the selected tracks.");
         }
-        position += 1 + stop.tracks_after;
+        ++position;
+        if (settings.auto_max && i + 1 < stops.size()) {
+            for (unsigned skipped = 0; skipped < *settings.auto_max && position < result.size() &&
+                 !fs::equivalent(utf8_path(result[position]), stops[i + 1].path); ++skipped) {
+                ++position;
+            }
+        } else {
+            position += stops[i].tracks_after;
+        }
+    }
+    if (position != result.size()) {
+        throw std::runtime_error("The backend returned extra tracks after the final stop.");
     }
     progress(total, total);
     return result;
 }
 
 IndexSummary index_library(const fs::path& root, const fs::path& database,
-                           const std::function<std::size_t(std::ostream&)>& write_paths,
-                           const std::function<void(std::size_t, std::size_t, std::size_t)>& progress,
+                           const WriteLibraryPaths& write_paths, const IndexProgress& progress,
                            const std::function<void()>& guard, bool create_index) {
     const auto python = backend_python(root, database, create_index);
     BackendFiles files(L"summary.txt");
-    std::ofstream manifest(files.manifest, std::ios::binary);
-    if (!manifest) throw std::runtime_error("Could not write the list of library files.");
-    const auto submitted = write_paths(manifest);
-    manifest.close();
-    if (!manifest) throw std::runtime_error("Could not save the list of library files.");
+    const auto submitted = write_manifest(files.manifest, write_paths);
     if (submitted == 0) return {};
 
     BackendLog log(files.log);
@@ -344,6 +371,66 @@ IndexSummary index_library(const fs::path& root, const fs::path& database,
         throw std::runtime_error("The backend returned an invalid indexing summary.");
     }
     progress(submitted, submitted, result.indexed);
+    return result;
+}
+
+IndexStatus read_index_status(const fs::path& root, const fs::path& database,
+                             const WriteLibraryPaths& write_paths, const std::function<void()>& guard) {
+    const auto python = backend_python(root, database, true);
+    BackendFiles files(L"index-status.txt");
+    const auto submitted = write_manifest(files.manifest, write_paths);
+    run_backend(python, root, database, files.manifest, files, "Index status", guard, {L"--index-status"});
+
+    std::ifstream summary(files.output, std::ios::binary);
+    IndexStatus result;
+    std::size_t shown;
+    if (!(summary >> result.exists >> result.indexed >> result.failed >> result.library_indexed >>
+          result.library_failed >> result.pending >> result.unsupported >> shown) ||
+        result.library_indexed > result.indexed || result.library_failed > result.failed ||
+        result.library_indexed + result.library_failed + result.pending + result.unsupported > submitted ||
+        shown > result.failed || shown > 500) {
+        throw std::runtime_error("The backend returned an invalid index status.");
+    }
+    summary.ignore((std::numeric_limits<std::streamsize>::max)(), '\n');
+    for (std::size_t i = 0; i < shown; ++i) {
+        guard();
+        std::string line;
+        std::getline(summary, line);
+        const auto tab = line.find('\t', 2);
+        if (!summary || line.size() < 3 || line[1] != '\t' || (line[0] != '0' && line[0] != '1') ||
+            tab == std::string::npos || tab == 2) {
+            throw std::runtime_error("The backend returned an invalid index error.");
+        }
+        result.errors.push_back({line.substr(2, tab - 2), line.substr(tab + 1), line[0] == '1'});
+    }
+    return result;
+}
+
+RetrySummary retry_index_errors(const fs::path& root, const fs::path& database,
+                                const IndexProgress& progress, const std::function<void()>& guard) {
+    const auto python = backend_python(root, database);
+    BackendFiles files(L"retry-errors.txt");
+    BackendLog log(files.log);
+    constexpr std::string_view prefix = "Retry progress ";
+    run_backend(python, root, database, files.manifest, files, "Retry failed files", [&] {
+        guard();
+        log.poll([&](const std::string& line) {
+            if (!line.starts_with(prefix)) return;
+            std::istringstream record(line.substr(prefix.size()));
+            std::size_t total, examined, recovered;
+            if (record >> total >> examined >> recovered && recovered <= examined && examined <= total) {
+                progress(examined, total, recovered);
+            }
+        });
+    }, {L"--retry-failed"});
+
+    RetrySummary result;
+    std::ifstream summary(files.output);
+    if (!(summary >> result.total >> result.recovered >> result.failed >> result.deferred >> result.unchanged) ||
+        result.recovered + result.failed + result.deferred + result.unchanged != result.total) {
+        throw std::runtime_error("The backend returned an invalid retry summary.");
+    }
+    progress(result.total, result.total, result.recovered);
     return result;
 }
 

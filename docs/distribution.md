@@ -1,14 +1,54 @@
-# Foo Sonic 0.6.0 for Windows x64
+# Foo Sonic 0.10.0 for Windows x64
 
-Run **Preferences → Components → Install** in foobar2000 and choose the bundled
-`.fb2k-component`. In a new profile, add your music to the foobar2000 media library
-and choose **Library → Foo Sonic → Index new or changed tracks**. The index is
-created in the profile at `foo_sonic/sonic.sqlite3`.
+## Install and update
 
-Existing users can keep their SQLite index in place via **Preferences → Advanced
-→ Tools → Foo Sonic → SQLite index path**. The package includes an isolated
-Python environment and uses its own copy of the audio decoders. Indexing and
-playlists work offline.
+1. Download `foo_sonic-0.10.0-x64.fb2k-component` from the
+   [GitHub release](https://github.com/thomasandro/foo_sonic/releases/tag/v0.10.0).
+2. In 64-bit foobar2000 on Windows, open **Preferences → Components → Install**
+   and select the downloaded file. Apply the change and restart foobar2000.
+3. For a fresh install, add your music to the foobar2000 media library, then
+   choose **Library → Foo Sonic → Index new or changed tracks**. By default,
+   this creates `foo_sonic/sonic.sqlite3` in your foobar2000 profile.
+
+For an update, install the new package the same way. Foo Sonic reuses the existing
+index. If you keep the index in a custom location, check **Preferences →
+Advanced → Tools → Foo Sonic → SQLite index path**. The bundle ships with Python,
+FFmpeg, FFprobe and the audio model. Indexing and playlists work offline.
+
+## Use DJ Stretch during playback
+
+1. Set **Playback → Order** to **Default** and play a track that has another track
+   after it in the playlist.
+2. Choose **Playback → Foo Sonic → DJ Stretch** to turn it on. Foo Sonic prepares
+   a sonic transition in the background and queues the intermediate tracks before
+   returning to the next original title. Your original playlist keeps its tracks
+   and order.
+3. In **Preferences → Advanced → Tools → Foo Sonic → DJ Stretch tracks per transition**,
+   choose a number from 0 to 20. The default is 3. Choose 0 for a direct transition.
+   Use the same **DJ Stretch** menu command again to turn it off.
+
+DJ Stretch gives priority to manually queued tracks. Normal playback continues
+if a transition arrives too late or the index cannot supply the requested
+number of intermediate tracks. This version supports sequential playback.
+
+## Find music and create journeys
+
+- Right-click one track and choose **Foo Sonic → Find 20 similar tracks** or
+  **Discover similar tracks**. Discovery limits repetitions of tagged artists
+  and albums and removes detected duplicates.
+- Select two or more tracks and choose **Foo Sonic → Create sonic journey**.
+  Arrange the selected tracks, choose an exact count or enable **Auto** with a
+  maximum, and set optional duration bounds for the intermediate tracks. Select
+  **Preview route** to inspect the order, then **Create playlist** to save it.
+
+## Maintain the index
+
+- **Library → Foo Sonic → Index new or changed tracks** scans the foobar2000
+  media library and reuses completed work. Rerun it after adding or replacing files.
+- **Library → Foo Sonic → Index status** shows catalogue totals, coverage of the
+  current media library and the last error recorded for a listed file. Select
+  **Retry failed files** to retry previous errors. Completed batches are kept if
+  you stop the retry.
 
 ## Third-party notices and sources
 
@@ -30,7 +70,7 @@ playlists work offline.
   `engine/ffmpeg/bin/` are the unmodified LGPL shared members of
   `ffmpeg-n8.1.3-41-ga8029b6528-win64-lgpl-shared-8.1.zip` from the
   [FFmpeg-Builds release](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-11-26-12-56).
-  License texts are in `licenses/`. The companion `foo_sonic-0.6.0-ffmpeg-source.zip`
+  License texts are in `licenses/`. The companion `foo_sonic-0.10.0-ffmpeg-source.zip`
   provides [the upstream FFmpeg revision](https://github.com/FFmpeg/FFmpeg/tree/a8029b6528fecbcb5d99b331cfc76e6467b9bc77)
   and the [build recipes and patches](https://github.com/FFmpeg-Builds/FFmpeg-Builds/tree/d05871a37b5fc80e00714c708edec35c7b9ebfb0).
   The recipes record the sources and build settings of the additional libraries

@@ -48,7 +48,7 @@ if ($Bundled) {
     if ($LASTEXITCODE -ne 0) { throw "Packaging failed with exit code $LASTEXITCODE." }
     return
 }
-$output = Join-Path $dist 'foo_sonic-0.6.0-x64-dev.fb2k-component'
+$output = Join-Path $dist 'foo_sonic-0.10.0-x64-dev.fb2k-component'
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $temporary = $output + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
