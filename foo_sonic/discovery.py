@@ -19,6 +19,7 @@ from .catalog import Neighbor
 
 CANDIDATE_LIMIT = 200
 TRACK_LIMIT = 20
+MAX_TRACK_LIMIT = 100
 ARTIST_LIMIT = 2
 ALBUM_LIMIT = 1
 TAG_BATCH_SIZE = 24
@@ -99,7 +100,7 @@ def same_recording(left: Recording, left_vector: np.ndarray, right: Recording, r
 
 
 def select_discovery(source: Path, source_vector: np.ndarray,
-                     candidates: list[tuple[Neighbor, np.ndarray]]) -> list[Neighbor]:
+                     candidates: list[tuple[Neighbor, np.ndarray]], *, limit: int = TRACK_LIMIT) -> list[Neighbor]:
     ffprobe = decoder_binary("ffprobe")
     if not ffprobe:
         raise ValueError("Discovery requires FFprobe to read artist and album tags.")
@@ -126,6 +127,6 @@ def select_discovery(source: Path, source_vector: np.ndarray,
                     artists[record.artist] += 1
                 if album is not None:
                     albums[album] += 1
-                if len(result) == TRACK_LIMIT:
+                if len(result) >= limit:
                     return result
     return result

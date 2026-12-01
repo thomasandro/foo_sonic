@@ -16,6 +16,7 @@ struct DialogState {
     const std::filesystem::path& database;
     const LoadIndexStatus& load;
     const RetryIndex& retry;
+    const CleanIndex& cleanup;
     fb2k::CCoreDarkModeHooks theme;
     modal_dialog_scope modal;
     std::optional<IndexStatus> status;
@@ -32,6 +33,7 @@ void set_busy(HWND window, DialogState& state, bool busy) {
     state.busy = busy;
     EnableWindow(GetDlgItem(window, IDC_INDEX_REFRESH), !busy);
     EnableWindow(GetDlgItem(window, IDC_INDEX_RETRY), !busy && state.status && state.status->failed > 0);
+    EnableWindow(GetDlgItem(window, IDC_INDEX_CLEANUP), !busy && state.status && state.status->exists);
     EnableWindow(GetDlgItem(window, IDCANCEL), !busy);
 }
 
@@ -55,11 +57,13 @@ void display_status(HWND window, const DialogState& state) {
     SendDlgItemMessageW(window, IDC_INDEX_ERRORS, LB_RESETCONTENT, 0, 0);
     if (state.status) {
         const auto& report = *state.status;
-        auto catalogue = std::to_wstring(report.indexed) + L" indexed, " + std::to_wstring(report.failed) + L" failed";
+        auto catalogue = std::to_wstring(report.indexed) + L" indexed, " + std::to_wstring(report.failed) +
+            L" failed, " + std::to_wstring(report.silent) + L" silent";
         if (!report.exists) catalogue = L"No index found at this path";
         SetDlgItemTextW(window, IDC_INDEX_CATALOGUE, catalogue.c_str());
         const auto library = std::to_wstring(report.library_indexed) + L" indexed, " +
-            std::to_wstring(report.library_failed) + L" failed, " + std::to_wstring(report.pending) +
+            std::to_wstring(report.library_failed) + L" failed, " + std::to_wstring(report.library_silent) +
+            L" silent, " + std::to_wstring(report.pending) +
             L" not yet in index, " + std::to_wstring(report.unsupported) + L" unsupported";
         SetDlgItemTextW(window, IDC_INDEX_LIBRARY, library.c_str());
 
@@ -100,6 +104,7 @@ void retry_errors(HWND window, DialogState& state) {
     try {
         if (const auto summary = state.retry(window)) {
             message = std::to_wstring(summary->recovered) + L" recovered, " +
+                std::to_wstring(summary->silent) + L" silent, " +
                 std::to_wstring(summary->failed) + L" still failing, " +
                 std::to_wstring(summary->deferred) + L" unavailable or changed";
             if (summary->unchanged) message += L", " + std::to_wstring(summary->unchanged) + L" already handled";
@@ -112,6 +117,18 @@ void retry_errors(HWND window, DialogState& state) {
     }
     SetDlgItemTextW(window, IDC_INDEX_RETRY_RESULT, message.c_str());
     refresh_status(window, state);
+}
+
+void clean_index(HWND window, DialogState& state) {
+    try {
+        if (const auto message = state.cleanup(window)) {
+            SetDlgItemTextW(window, IDC_INDEX_RETRY_RESULT, message->c_str());
+            refresh_status(window, state);
+        }
+    } catch (const std::exception& error) {
+        show_error(window, error.what());
+        refresh_status(window, state);
+    }
 }
 
 INT_PTR CALLBACK dialog_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
@@ -145,9 +162,11 @@ INT_PTR CALLBACK dialog_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     }
     const bool refresh = message == load_status_message || (message == WM_COMMAND && command == IDC_INDEX_REFRESH);
     const bool retry = message == WM_COMMAND && command == IDC_INDEX_RETRY && state->status && state->status->failed > 0;
-    if (!refresh && !retry) return FALSE;
+    const bool cleanup = message == WM_COMMAND && command == IDC_INDEX_CLEANUP && state->status && state->status->exists;
+    if (!refresh && !retry && !cleanup) return FALSE;
     set_busy(window, *state, true);
     if (retry) retry_errors(window, *state);
+    else if (cleanup) clean_index(window, *state);
     else refresh_status(window, *state);
     set_busy(window, *state, false);
     return TRUE;
@@ -155,9 +174,10 @@ INT_PTR CALLBACK dialog_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
 
 }
 
-void show_index_status(const std::filesystem::path& database, const LoadIndexStatus& load, const RetryIndex& retry) {
+void show_index_status(const std::filesystem::path& database, const LoadIndexStatus& load, const RetryIndex& retry,
+                       const CleanIndex& cleanup) {
     if (!ModalDialogPrologue()) return;
-    DialogState state{database, load, retry};
+    DialogState state{database, load, retry, cleanup};
     const auto result = DialogBoxParamW(core_api::get_my_instance(), MAKEINTRESOURCEW(IDD_INDEX_STATUS),
         core_api::get_main_window(), dialog_proc, reinterpret_cast<LPARAM>(&state));
     if (state.error) std::rethrow_exception(state.error);

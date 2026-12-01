@@ -43,6 +43,7 @@ public:
         const auto directory = fs::temp_directory_path() / (std::wstring(L"foo_sonic-") + suffix);
         manifest = directory / L"library.txt";
         durations = directory / L"durations.txt";
+        decode = directory / L"native-decode";
         output = directory / output_name;
         log = directory / L"backend.log";
         if (!fs::create_directory(directory)) {
@@ -54,6 +55,7 @@ public:
         std::error_code ignored;
         fs::remove(manifest, ignored);
         fs::remove(durations, ignored);
+        fs::remove_all(decode, ignored);
         fs::remove(output, ignored);
         fs::remove(log, ignored);
         fs::remove(output.parent_path(), ignored);
@@ -61,6 +63,7 @@ public:
 
     fs::path manifest;
     fs::path durations;
+    fs::path decode;
     fs::path output;
     fs::path log;
 };
@@ -108,10 +111,14 @@ std::wstring quote_argument(const std::wstring& value) {
 void run_backend(const fs::path& python, const fs::path& root, const fs::path& database,
                  const fs::path& input, const BackendFiles& files, const char* operation,
                  const std::function<void()>& guard,
-                 const std::vector<std::wstring>& options = {}) {
+                 const std::vector<std::wstring>& options = {}, const NativeDecode& decode = {}) {
     guard();
     std::wstring command = quote_argument(python.native()) + L" -X utf8 -m foo_sonic.foobar_bridge";
     for (const auto& option : options) command += L" " + quote_argument(option);
+    if (decode) {
+        fs::create_directory(files.decode);
+        command += L" --native-decoder " + quote_argument(files.decode.native());
+    }
     for (const auto* argument : {&database, &input, &files.output, &files.log}) {
         command += L" " + quote_argument(argument->native());
     }
@@ -149,6 +156,7 @@ void run_backend(const fs::path& python, const fs::path& root, const fs::path& d
             const auto result = WaitForSingleObject(child.get(), 100);
             if (result == WAIT_OBJECT_0) break;
             if (result != WAIT_TIMEOUT) fail_windows("WaitForSingleObject");
+            if (decode) decode(files.decode);
         }
         if (!GetExitCodeProcess(child.get(), &exit_code)) fail_windows("GetExitCodeProcess");
     } catch (...) {
@@ -225,6 +233,9 @@ fs::path utf8_path(const std::string& path) {
 
 std::vector<std::string> find_neighbors(const SearchRequest& request,
                                         const std::function<void()>& guard) {
+    if (request.limit < 1 || request.limit > max_neighbor_count) {
+        throw std::runtime_error("The number of similar tracks must be between 1 and 100.");
+    }
     const auto python = backend_python(request.root, request.database);
     if (!request.seed.is_absolute() || !fs::is_regular_file(request.seed)) {
         throw std::runtime_error("The selected track is not an accessible file.");
@@ -232,9 +243,13 @@ std::vector<std::string> find_neighbors(const SearchRequest& request,
     BackendFiles files(L"neighbors.m3u8");
     std::vector<std::wstring> options;
     if (request.discovery) options.emplace_back(L"--discover");
+    if (request.limit != default_neighbor_count) {
+        options.emplace_back(L"--limit");
+        options.push_back(std::to_wstring(request.limit));
+    }
     run_backend(python, request.root, request.database, request.seed, files,
                 request.discovery ? "Discovery" : "Search", guard, options);
-    return read_playlist(files.output, 20);
+    return read_playlist(files.output, request.limit);
 }
 
 std::vector<std::string> find_journey(const fs::path& root, const fs::path& database,
@@ -339,7 +354,7 @@ std::vector<std::string> find_journey(const fs::path& root, const fs::path& data
 
 IndexSummary index_library(const fs::path& root, const fs::path& database,
                            const WriteLibraryPaths& write_paths, const IndexProgress& progress,
-                           const std::function<void()>& guard, bool create_index) {
+                           const std::function<void()>& guard, bool create_index, const NativeDecode& decode) {
     const auto python = backend_python(root, database, create_index);
     BackendFiles files(L"summary.txt");
     const auto submitted = write_manifest(files.manifest, write_paths);
@@ -360,14 +375,14 @@ IndexSummary index_library(const fs::path& root, const fs::path& database,
                 progress(examined, submitted, indexed);
             }
         });
-    }, options);
+    }, options, decode);
 
     IndexSummary result;
     std::ifstream summary(files.output);
     if (!(summary >> result.examined >> result.indexed >> result.unchanged >> result.failed >>
-          result.known_errors >> result.deferred >> result.skipped) ||
+          result.known_errors >> result.deferred >> result.skipped >> result.silent) ||
         result.examined + result.skipped != submitted ||
-        result.indexed + result.unchanged + result.failed + result.known_errors + result.deferred != result.examined) {
+        result.indexed + result.unchanged + result.failed + result.known_errors + result.deferred + result.silent != result.examined) {
         throw std::runtime_error("The backend returned an invalid indexing summary.");
     }
     progress(submitted, submitted, result.indexed);
@@ -385,9 +400,10 @@ IndexStatus read_index_status(const fs::path& root, const fs::path& database,
     IndexStatus result;
     std::size_t shown;
     if (!(summary >> result.exists >> result.indexed >> result.failed >> result.library_indexed >>
-          result.library_failed >> result.pending >> result.unsupported >> shown) ||
+          result.library_failed >> result.pending >> result.unsupported >> shown >> result.silent >> result.library_silent) ||
         result.library_indexed > result.indexed || result.library_failed > result.failed ||
-        result.library_indexed + result.library_failed + result.pending + result.unsupported > submitted ||
+        result.library_silent > result.silent ||
+        result.library_indexed + result.library_failed + result.pending + result.unsupported + result.library_silent > submitted ||
         shown > result.failed || shown > 500) {
         throw std::runtime_error("The backend returned an invalid index status.");
     }
@@ -407,7 +423,8 @@ IndexStatus read_index_status(const fs::path& root, const fs::path& database,
 }
 
 RetrySummary retry_index_errors(const fs::path& root, const fs::path& database,
-                                const IndexProgress& progress, const std::function<void()>& guard) {
+                                const IndexProgress& progress, const std::function<void()>& guard,
+                                const NativeDecode& decode) {
     const auto python = backend_python(root, database);
     BackendFiles files(L"retry-errors.txt");
     BackendLog log(files.log);
@@ -422,15 +439,81 @@ RetrySummary retry_index_errors(const fs::path& root, const fs::path& database,
                 progress(examined, total, recovered);
             }
         });
-    }, {L"--retry-failed"});
+    }, {L"--retry-failed"}, decode);
 
     RetrySummary result;
     std::ifstream summary(files.output);
-    if (!(summary >> result.total >> result.recovered >> result.failed >> result.deferred >> result.unchanged) ||
-        result.recovered + result.failed + result.deferred + result.unchanged != result.total) {
+    if (!(summary >> result.total >> result.recovered >> result.failed >> result.deferred >> result.unchanged >> result.silent) ||
+        result.recovered + result.failed + result.deferred + result.unchanged + result.silent != result.total) {
         throw std::runtime_error("The backend returned an invalid retry summary.");
     }
     progress(result.total, result.total, result.recovered);
+    return result;
+}
+
+namespace {
+
+void run_cleanup_backend(const fs::path& root, const fs::path& database, const BackendFiles& files,
+                         const wchar_t* command, const IndexProgress& progress, const std::function<void()>& guard) {
+    const auto python = backend_python(root, database);
+    BackendLog log(files.log);
+    constexpr std::string_view prefix = "Cleanup progress ";
+    run_backend(python, root, database, files.manifest, files, "Index cleanup", [&] {
+        guard();
+        log.poll([&](const std::string& line) {
+            if (!line.starts_with(prefix)) return;
+            std::istringstream record(line.substr(prefix.size()));
+            std::size_t checked, total;
+            if (record >> checked >> total && checked <= total) progress(checked, total, 0);
+        });
+    }, {command});
+}
+
+}
+
+CleanupPreview preview_index_cleanup(const fs::path& root, const fs::path& database,
+                                    const IndexProgress& progress, const std::function<void()>& guard) {
+    BackendFiles files(L"cleanup-preview.txt");
+    run_cleanup_backend(root, database, files, L"--preview-cleanup", progress, guard);
+    CleanupPreview preview;
+    std::size_t missing;
+    std::ifstream summary(files.output);
+    if (!(summary >> preview.examined >> missing >> preview.protected_count) ||
+        missing > preview.examined || preview.protected_count > preview.examined - missing) {
+        throw std::runtime_error("The backend returned an invalid cleanup preview.");
+    }
+    std::ifstream manifest(files.manifest, std::ios::binary);
+    if (!manifest) throw std::runtime_error("Could not read the cleanup plan.");
+    for (std::string line; std::getline(manifest, line);) {
+        guard();
+        if (line.find('\t') == std::string::npos || preview.entries.size() == missing) {
+            throw std::runtime_error("The backend returned an invalid cleanup entry.");
+        }
+        preview.entries.push_back(std::move(line));
+    }
+    if (!manifest.eof() || preview.entries.size() != missing) {
+        throw std::runtime_error("The backend returned an incomplete cleanup plan.");
+    }
+    return preview;
+}
+
+CleanupResult apply_index_cleanup(const fs::path& root, const fs::path& database, const CleanupPreview& preview,
+                                  const IndexProgress& progress, const std::function<void()>& guard) {
+    BackendFiles files(L"cleanup-result.txt");
+    write_manifest(files.manifest, [&](std::ostream& out) {
+        for (const auto& entry : preview.entries) {
+            guard();
+            out << entry << '\n';
+        }
+        return preview.entries.size();
+    });
+    run_cleanup_backend(root, database, files, L"--apply-cleanup", progress, guard);
+    CleanupResult result;
+    std::ifstream summary(files.output);
+    if (!(summary >> result.removed >> result.retained) || result.removed > preview.entries.size() ||
+        result.retained != preview.entries.size() - result.removed) {
+        throw std::runtime_error("The backend returned an invalid cleanup result.");
+    }
     return result;
 }
 

@@ -10,8 +10,8 @@ import sys
 import numpy as np
 
 from .audio import Embedder, TrackError, download_model
-from .catalog import Track, index, log, lookup, neighbors, open_catalog, path_key, write_playlist
-from .discovery import CANDIDATE_LIMIT, TRACK_LIMIT, select_discovery
+from .catalog import Track, catalogue_counts, index, log, lookup, neighbors, open_catalog, path_key, write_playlist
+from .discovery import CANDIDATE_LIMIT, MAX_TRACK_LIMIT, TRACK_LIMIT, select_discovery
 
 
 def parser() -> argparse.ArgumentParser:
@@ -25,8 +25,10 @@ def parser() -> argparse.ArgumentParser:
     build.add_argument("--workers", type=int, choices=range(1, 9), default=2)
     build.add_argument("--retry-errors", action="store_true")
     commands.add_parser("status", help="count indexed tracks and cached errors")
-    search = commands.add_parser("similar", help="find the 20 closest indexed tracks")
+    search = commands.add_parser("similar", help="find the closest indexed tracks")
     search.add_argument("source", type=Path)
+    search.add_argument("--limit", type=int, choices=range(1, MAX_TRACK_LIMIT + 1), default=TRACK_LIMIT,
+                        metavar="N", help=f"number of matches, 1–{MAX_TRACK_LIMIT} (default: {TRACK_LIMIT})")
     search.add_argument("--discover", action="store_true", help="vary artists and albums among similar tracks")
     search.add_argument("--json", action="store_true", help="emit JSON rather than text")
     search.add_argument("--m3u8", type=Path, help="create a playlist for foobar2000")
@@ -45,13 +47,13 @@ def search_catalog(args: argparse.Namespace) -> None:
             query = np.frombuffer(cached[2], dtype="<f4")
         else:
             query = Embedder(args.model).embed(seed.path)
-        limit = CANDIDATE_LIMIT if args.discover else TRACK_LIMIT
+        limit = max(CANDIDATE_LIMIT, args.limit * 10) if args.discover else args.limit
         matches = neighbors(conn, query, seed.key, limit=limit)
         if args.discover:
             candidates = [(match, np.frombuffer(lookup(conn, path_key(Path(match.path)))[2], dtype="<f4"))
                           for match in matches]
     if args.discover:
-        matches = select_discovery(source, query, candidates)
+        matches = select_discovery(source, query, candidates, limit=args.limit)
     if args.m3u8:
         write_playlist(args.m3u8, (match.path for match in matches))
     if args.json:
@@ -80,10 +82,8 @@ def main() -> int:
             print(json.dumps(results))
         elif args.command == "status":
             with open_catalog(args.db) as conn:
-                indexed, failed = conn.execute(
-                    "SELECT count(embedding), count(error) FROM tracks"
-                ).fetchone()
-            print(json.dumps({"indexed": indexed, "failed": failed}))
+                indexed, failed, silent = catalogue_counts(conn)
+            print(json.dumps({"indexed": indexed, "failed": failed, "silent": silent}))
         elif args.command == "similar":
             search_catalog(args)
     except KeyboardInterrupt:

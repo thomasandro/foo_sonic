@@ -12,6 +12,7 @@ import numpy as np
 
 from .audio import DIMENSIONS, Embedder, decoder_binary, duration_from_probe
 from .catalog import SEARCH_BATCH_SIZE, Track, lookup, open_catalog, path_key
+from .discovery import tag_key
 
 
 DEFAULT_INTERMEDIATE_TRACKS = 9
@@ -21,6 +22,19 @@ NO_DURATION_LIMIT = (None, None)
 # Heuristics for this embedding model, expressed as cosine distances.
 AUTO_COMFORT_DISTANCE = 0.065
 AUTO_IMPROVEMENT = 0.20
+REEL_PREFIX = re.compile(r"^(?:reel|tape)\s*#?\s*\d+[a-z]?\s*[:–—-]\s*")
+TRACK_PREFIX = re.compile(r"^\d+(?:[.-]\d+)*[. _-]+")
+TITLE_SUFFIX = re.compile(r"\s*(?:\(([^()]*)\)|\[([^\[\]]*)\])$")
+DASH_SUFFIX = re.compile(r"^(.*)\s+[-–—]\s+(.+)$")
+BARE_TAKE_SUFFIX = re.compile(r"\s+(?:take|prise)\s*#?\s*\d+[a-z]?$")
+VERSION_LABEL = re.compile(
+    r"^(?:take|prise|reel|tape|version|mix)\s*#?\s*\d+\b"
+    r"|^(?:alternate|alternative|acoustic|demo|instrumental|rehearsal|outtake|mono|stereo)"
+    r"(?:$|[\s:–—-]+(?:version|mix|take|recording|\d+))"
+    r"|^live(?:$|[\s:–—-]+(?:at|from|in|on|version|recording|\d+)\b)"
+    r"|\b(?:false start|remix|remaster(?:ed)?|(?:radio|single) edit|"
+    r"(?:album|single|original|extended) version|(?:album|original|extended|club) mix)(?:\s+\d{4})?$"
+)
 
 
 class NoJourneyRoute(ValueError):
@@ -156,24 +170,70 @@ def audio_tags(path, ffprobe, probe_duration=False):
             fields += ":format=duration:stream=duration"
         result = subprocess.run(
             [ffprobe, "-v", "error", "-protocol_whitelist", "file,pipe", "-select_streams", "a:0",
-             "-show_entries", fields, "-of", "json", str(path)],
+             "-show_entries", fields, "-of", "json=string_validation=ignore", str(path)],
             capture_output=True, timeout=10, check=True,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        details = json.loads(result.stdout.decode("utf-8", "replace"))
+        # Older ID3 tags can contain Windows-1252 bytes alongside valid UTF-8 tags.
+        # Repair only the undecodable bytes before comparing artist and song titles.
+        text = result.stdout.decode("utf-8", "surrogateescape")
+        text = re.sub(r"[\udc80-\udcff]+",
+                      lambda match: match[0].encode("utf-8", "surrogateescape").decode("cp1252", "replace"), text)
+        details = json.loads(text)
     except (OSError, subprocess.SubprocessError, ValueError):
         return {}
     tags = {}
     for section in [*details.get("streams", []), details.get("format", {})]:
-        tags.update({key.casefold(): re.sub(r"[\W_]+", "", value.casefold())
-                     for key, value in section.get("tags", {}).items()})
+        tags.update({key.casefold(): value for key, value in section.get("tags", {}).items() if value.strip()})
     if probe_duration:
         tags["duration"] = duration_from_probe(details)
     return tags
 
 
+def compact_tag(value):
+    return re.sub(r"[\W_]+", "", tag_key(value))
+
+
+def song_key(record, path):
+    if not record:
+        return None
+    artist = compact_tag(record.get("artist", ""))
+    if not artist:
+        return None
+    original = tag_key(record.get("title") or TRACK_PREFIX.sub("", path.stem))
+    title = REEL_PREFIX.sub("", original)
+    while title:
+        if suffix := TITLE_SUFFIX.search(title):
+            base = title[:suffix.start()]
+            annotation = suffix[1] or suffix[2] or ""
+        elif suffix := DASH_SUFFIX.match(title):
+            base, annotation = suffix.groups()
+        else:
+            break
+        if not VERSION_LABEL.search(annotation.strip()):
+            break
+        title = base.rstrip()
+    title = compact_tag(BARE_TAKE_SUFFIX.sub("", title)) or compact_tag(original)
+    return (artist, title) if title else None
+
+
+def selected_songs(paths, inspect):
+    songs = {}
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        for path, record in zip(paths, workers.map(inspect, paths)):
+            song = song_key(record, path)
+            if song is None:
+                continue
+            if song in songs:
+                raise ValueError(
+                    f"Choose one version of each song for the journey stops.\n{songs[song].name}\n{path.name}"
+                )
+            songs[song] = path
+    return set(songs)
+
+
 def choose_route(paths, start, finish, source, destination, layers, fallback, bounds, durations,
-                 inspect, *, smoothest=False):
+                 inspect, reserved_songs, *, smoothest=False):
     restrict_duration = bounds != NO_DURATION_LIMIT
     minimum, maximum = bounds
     tags = {}
@@ -181,6 +241,7 @@ def choose_route(paths, start, finish, source, destination, layers, fallback, bo
         endpoints = list(workers.map(inspect, (source, destination)))
         if any(endpoint is None for endpoint in endpoints):
             raise ValueError("The departure or arrival file is no longer accessible.")
+        endpoint_artists = {compact_tag(record.get("artist", "")) for record in endpoints}
         for pools in (layers, fallback):
             active_pools = pools
             unavailable, repeated_artists = set(), set()
@@ -207,8 +268,8 @@ def choose_route(paths, start, finish, source, destination, layers, fallback, bo
                     lambda track_id: inspect(paths[track_id], restrict_duration and track_id not in durations),
                     unchecked,
                 )))
-                used_artists = {record.get("artist") for record in endpoints}
-                used_recordings = {(record.get("artist"), record.get("title")) for record in endpoints}
+                used_artists = endpoint_artists.copy()
+                used_songs = reserved_songs.copy()
                 conflicts, artist_conflicts = set(), set()
                 for track_id in route:
                     record = tags[track_id]
@@ -221,11 +282,13 @@ def choose_route(paths, start, finish, source, destination, layers, fallback, bo
                                 (maximum is not None and length > maximum)):
                             conflicts.add(track_id)
                             continue
-                    artist, title = record.get("artist"), record.get("title")
-                    if artist and title and (artist, title) in used_recordings:
+                    song = song_key(record, paths[track_id])
+                    if song in used_songs:
                         conflicts.add(track_id)
                         continue
-                    used_recordings.add((artist, title))
+                    if song is not None:
+                        used_songs.add(song)
+                    artist = compact_tag(record.get("artist", ""))
                     if artist and artist in used_artists:
                         artist_conflicts.add(track_id)
                     used_artists.add(artist)
@@ -234,7 +297,9 @@ def choose_route(paths, start, finish, source, destination, layers, fallback, bo
                 unavailable.update(conflicts)
                 repeated_artists.update(artist_conflicts)
     suffix = " within the chosen duration range" if restrict_duration else ""
-    raise NoJourneyRoute(f"The index does not contain enough accessible tracks{suffix} for a sonic journey.")
+    raise NoJourneyRoute(
+        f"The index does not contain enough accessible tracks with distinct songs{suffix} for a sonic journey."
+    )
 
 
 def auto_route(paths, start, finish, layers, fallback, limit, direct, pick):
@@ -309,14 +374,22 @@ def plan_journey(database: Path, tracks: list[Path], gaps: list[int], model: Pat
     if len({seed.key for seed in seeds}) != len(seeds):
         raise ValueError("Select two or more different tracks for a sonic journey.")
     initial = [seed.path for seed in seeds]
+    ffprobe = decoder_binary("ffprobe")
+
+    @cache
+    def inspect(path, probe_duration=False):
+        return audio_tags(path, ffprobe, probe_duration)
+
+    reserved_songs = selected_songs(initial, inspect)
     if not any(gaps):
         return initial
 
     return fill_journey(database, seeds, gaps, model, require_full, on_segment, bounds, duration_file,
-                        auto_max is not None)
+                        auto_max is not None, inspect, reserved_songs)
 
 
-def fill_journey(database, seeds, gaps, model, require_full, on_segment, bounds, duration_file, automatic):
+def fill_journey(database, seeds, gaps, model, require_full, on_segment, bounds, duration_file, automatic,
+                 inspect, reserved_songs):
     @cache
     def embedder():
         return Embedder(model)
@@ -327,10 +400,6 @@ def fill_journey(database, seeds, gaps, model, require_full, on_segment, bounds,
         if cached and cached[:2] == (seed.mtime_ns, seed.size) and cached[2] is not None:
             return np.frombuffer(cached[2], dtype="<f4")
         return embedder().embed(seed.path)
-
-    @cache
-    def ffprobe():
-        return decoder_binary("ffprobe")
 
     result = [seeds[0].path]
     with open_catalog(database) as conn:
@@ -367,13 +436,9 @@ def fill_journey(database, seeds, gaps, model, require_full, on_segment, bounds,
                     paths[item] = Path(filename)
                     if length is not None:
                         durations[item] = length
-                @cache
-                def inspect(path, probe_duration=False):
-                    return audio_tags(path, ffprobe(), probe_duration)
-
                 def pick(stops, reserve, *, smoothest=False):
                     return choose_route(paths, start, finish, source.path, destination.path, stops, reserve,
-                                        bounds, durations, inspect, smoothest=smoothest)
+                                        bounds, durations, inspect, reserved_songs, smoothest=smoothest)
 
                 try:
                     ids = (auto_route(paths, start, finish, layers, fallback, count, direct, pick)
@@ -383,9 +448,13 @@ def fill_journey(database, seeds, gaps, model, require_full, on_segment, bounds,
                 if require_full and not automatic and len(ids) != count:
                     raise ValueError(
                         f"Part {segment + 1} ({source.path.name} to {destination.path.name}) has "
-                        f"only {len(ids)} of {count} requested tracks. Try a smaller number."
+                        f"only {len(ids)} of {count} requested tracks after filtering. Try a smaller number."
                     )
                 excluded.update(ids)
+                for item in ids:
+                    song = song_key(inspect(paths[item], restrict_duration and item not in durations), paths[item])
+                    if song is not None:
+                        reserved_songs.add(song)
                 result.extend(paths[item] for item in ids)
             result.append(destination.path)
     return result

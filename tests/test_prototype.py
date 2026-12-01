@@ -14,7 +14,7 @@ import numpy as np
 
 from foo_sonic.audio import (
     DIMENSIONS, MEL_BANDS, PATCH_FRAMES, SAMPLE_RATE, Decoder, TrackError, clip_ranges,
-    log_mel_patches, model_bytes,
+    SilentTrack, audible_clips, log_mel_patches, model_bytes, read_pcm,
 )
 from foo_sonic.catalog import Track, index, lookup, neighbors, open_catalog, save_results
 
@@ -105,7 +105,7 @@ class CatalogueTests(unittest.TestCase):
             expected.insert(0, str(file.path))
         data.append((self.audio_file("cassé.wav"), None, "invalid audio"))
         with open_catalog(self.database, write=True) as conn:
-            self.assertEqual(save_results(conn, data), (26, 1, 0))
+            self.assertEqual(save_results(conn, data), (26, 1, 0, 0))
         with open_catalog(self.database) as conn, patch("foo_sonic.catalog.SEARCH_BATCH_SIZE", 7):
             results = neighbors(conn, unit_vector(), seed.key, 20)
         self.assertEqual([result.path for result in results], expected[:20])
@@ -139,7 +139,7 @@ class CatalogueTests(unittest.TestCase):
         track = self.audio_file("changing.wav")
         track.path.write_bytes(b"changed")
         with open_catalog(self.database, write=True) as conn:
-            self.assertEqual(save_results(conn, [(track, unit_vector().tobytes(), None)]), (0, 0, 1))
+            self.assertEqual(save_results(conn, [(track, unit_vector().tobytes(), None)]), (0, 0, 1, 0))
             self.assertIsNone(lookup(conn, track.key))
 
     def test_rejects_an_unrelated_database(self):
@@ -156,6 +156,36 @@ class CatalogueTests(unittest.TestCase):
     "The integration test requires the pinned model, FFmpeg and FFprobe.",
 )
 class IntegrationTests(unittest.TestCase):
+    def test_silence_check_and_channel_fallback_preserve_real_audio(self):
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        seconds = 66
+        samples = np.zeros((seconds * SAMPLE_RATE, 2), dtype="<i2")
+        decoder = Decoder()
+
+        def write(name):
+            path = folder / name
+            with wave.open(str(path), "wb") as stream:
+                stream.setparams((2, 2, SAMPLE_RATE, 0, "NONE", ""))
+                stream.writeframes(samples.tobytes())
+            return path
+
+        with self.assertRaises(SilentTrack):
+            decoder.clips(write("silence.wav"))
+        samples[-SAMPLE_RATE:, :] = 16000
+        self.assertFalse(audible_clips(decoder.clips(write("hidden.wav"))))
+        samples[:, 0], samples[:, 1] = 16000, -16000
+        recovered = audible_clips(decoder.clips(write("out-of-phase.wav")))
+        self.assertEqual(len(recovered), 3)
+        for clip in recovered:
+            np.testing.assert_allclose(clip, 16000 / 32768, atol=1e-5)
+        samples[:, 1] = 8000
+        normal_file = write("in-phase.wav")
+        original_mix = read_pcm([decoder.ffmpeg, "-v", "error", "-i", str(normal_file), "-t", "9"])
+        normal = audible_clips(decoder.clips(normal_file))
+        self.assertEqual(len(normal), 3)
+        for clip in normal:
+            np.testing.assert_array_equal(clip, original_mix)
+
     def test_library_bridge_can_create_a_new_index(self):
         folder = Path(self.enterContext(TemporaryDirectory()))
         database = folder / "Nouveau profil" / "foo_sonic" / "sonic.sqlite3"
@@ -170,7 +200,7 @@ class IntegrationTests(unittest.TestCase):
         self.assertFalse(database.exists())
         result = subprocess.run([*command, "--create-index", *files], capture_output=True, timeout=120)
         self.assertEqual(result.returncode, 0, log.read_text(encoding="utf-8"))
-        self.assertEqual(list(map(int, summary.read_text().split())), [1, 1, 0, 0, 0, 0, 0])
+        self.assertEqual(list(map(int, summary.read_text().split())), [1, 1, 0, 0, 0, 0, 0, 0])
         with open_catalog(database) as conn:
             self.assertIsNotNone(lookup(conn, Track.read(track).key)[2])
 
@@ -208,7 +238,7 @@ class IntegrationTests(unittest.TestCase):
             capture_output=True, timeout=120,
         )
         self.assertEqual(result.returncode, 0, log.read_text(encoding="utf-8") if log.exists() else result.stderr)
-        self.assertEqual(list(map(int, summary.read_text().split())), [5, 2, 1, 0, 1, 1, 1])
+        self.assertEqual(list(map(int, summary.read_text().split())), [5, 2, 1, 0, 1, 1, 1, 0])
         with open_catalog(database) as conn:
             self.assertEqual(lookup(conn, Track.read(existing).key), previous)
             self.assertEqual(lookup(conn, Track.read(untouched).key), kept)
@@ -249,7 +279,7 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual((initial["indexed"], initial["failed"]), (25, 1))
         repeat = json.loads(cli("index", tracks).stdout)
         self.assertEqual((repeat["indexed"], repeat["unchanged"], repeat["known_errors"]), (0, 25, 1))
-        self.assertEqual(json.loads(cli("status").stdout), {"indexed": 25, "failed": 1})
+        self.assertEqual(json.loads(cli("status").stdout), {"indexed": 25, "failed": 1, "silent": 0})
 
         playlist = folder / "Voisins.m3u8"
         result = json.loads(cli("similar", seed, "--json", "--m3u8", playlist).stdout)
@@ -260,6 +290,22 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(playlist.read_text(encoding="utf-8-sig").splitlines(),
                          ["#EXTM3U", *(match["path"] for match in result)])
         self.assertEqual(cli("similar", seed, "--m3u8", playlist, check=False).returncode, 1)
+
+        more = json.loads(cli("similar", seed, "--limit", 24, "--json").stdout)
+        self.assertEqual(len(more), 24)
+        self.assertEqual(more[:20], result)
+        for limit in (0, 101):
+            self.assertEqual(cli("similar", seed, "--limit", limit, check=False).returncode, 2)
+
+        shorter, log = folder / "Voisins - 3.m3u8", folder / "search.log"
+        bridged = subprocess.run(
+            [sys.executable, "-X", "utf8", "-m", "foo_sonic.foobar_bridge", "--limit", "3",
+             *map(str, (folder / "test.sqlite3", seed, shorter, log))],
+            capture_output=True, timeout=120,
+        )
+        self.assertEqual(bridged.returncode, 0, log.read_text(encoding="utf-8") if log.exists() else bridged.stderr)
+        self.assertEqual(shorter.read_text(encoding="utf-8-sig").splitlines(),
+                         ["#EXTM3U", *(match["path"] for match in result[:3])])
 
         external = folder / "Autre référence.wav"
         shutil.copyfile(seed, external)

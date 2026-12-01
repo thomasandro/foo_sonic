@@ -10,11 +10,15 @@
 
 namespace sonic {
 
+inline constexpr unsigned default_neighbor_count = 20;
+inline constexpr unsigned max_neighbor_count = 100;
+
 struct SearchRequest {
     std::filesystem::path root;
     std::filesystem::path database;
     std::filesystem::path seed;
     bool discovery = false;
+    unsigned limit = default_neighbor_count;
 };
 
 inline constexpr unsigned default_intermediate_tracks = 9;
@@ -45,6 +49,7 @@ struct IndexSummary {
     std::size_t known_errors = 0;
     std::size_t deferred = 0;
     std::size_t skipped = 0;
+    std::size_t silent = 0;
 };
 
 struct IndexError {
@@ -61,6 +66,8 @@ struct IndexStatus {
     std::size_t library_failed = 0;
     std::size_t pending = 0;
     std::size_t unsupported = 0;
+    std::size_t silent = 0;
+    std::size_t library_silent = 0;
     std::vector<IndexError> errors;
 };
 
@@ -70,10 +77,23 @@ struct RetrySummary {
     std::size_t failed = 0;
     std::size_t deferred = 0;
     std::size_t unchanged = 0;
+    std::size_t silent = 0;
+};
+
+struct CleanupPreview {
+    std::size_t examined = 0;
+    std::size_t protected_count = 0;
+    std::vector<std::string> entries;
+};
+
+struct CleanupResult {
+    std::size_t removed = 0;
+    std::size_t retained = 0;
 };
 
 using WriteLibraryPaths = std::function<std::size_t(std::ostream&)>;
 using IndexProgress = std::function<void(std::size_t, std::size_t, std::size_t)>;
+using NativeDecode = std::function<void(const std::filesystem::path&)>;
 
 std::filesystem::path utf8_path(const std::string& path);
 std::vector<std::string> find_neighbors(const SearchRequest& request,
@@ -87,10 +107,17 @@ std::vector<std::string> find_journey(const std::filesystem::path& root,
                                     const std::function<void()>& guard);
 IndexSummary index_library(const std::filesystem::path& root, const std::filesystem::path& database,
                            const WriteLibraryPaths& write_paths, const IndexProgress& progress,
-                           const std::function<void()>& guard, bool create_index = false);
+                           const std::function<void()>& guard, bool create_index = false,
+                           const NativeDecode& decode = {});
 IndexStatus read_index_status(const std::filesystem::path& root, const std::filesystem::path& database,
                              const WriteLibraryPaths& write_paths, const std::function<void()>& guard);
 RetrySummary retry_index_errors(const std::filesystem::path& root, const std::filesystem::path& database,
-                                const IndexProgress& progress, const std::function<void()>& guard);
+                                const IndexProgress& progress, const std::function<void()>& guard,
+                                const NativeDecode& decode = {});
+CleanupPreview preview_index_cleanup(const std::filesystem::path& root, const std::filesystem::path& database,
+                                    const IndexProgress& progress, const std::function<void()>& guard);
+CleanupResult apply_index_cleanup(const std::filesystem::path& root, const std::filesystem::path& database,
+                                  const CleanupPreview& preview, const IndexProgress& progress,
+                                  const std::function<void()>& guard);
 
 }

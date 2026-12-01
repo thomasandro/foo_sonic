@@ -44,10 +44,14 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(recording.duration, 180.4)
         self.assertEqual(str(recording.musicbrainz_id), "45ae7584-793d-4636-8a0b-3d66f095927d")
 
-    def test_results_stop_at_twenty_in_score_order(self):
+    def test_results_respect_the_requested_limit_in_score_order(self):
         vector = np.array([1.0, 0.0])
         candidates = [(Neighbor(f"track {i}", 1 - i / 100), vector) for i in range(35)]
         with (patch("foo_sonic.discovery.decoder_binary", return_value="ffprobe"),
               patch("foo_sonic.discovery.read_recording", return_value=Recording())):
             actual = select_discovery(Path("seed"), vector, candidates)
+            fewer = select_discovery(Path("seed"), vector, candidates, limit=3)
+            more = select_discovery(Path("seed"), vector, candidates, limit=30)
         self.assertEqual(actual, [match for match, _ in candidates[:20]])
+        self.assertEqual(fewer, [match for match, _ in candidates[:3]])
+        self.assertEqual(more, [match for match, _ in candidates[:30]])

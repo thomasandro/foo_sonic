@@ -1,19 +1,24 @@
 #include <foobar2000/SDK/foobar2000.h>
 #include <foobar2000/SDK/advconfig_impl.h>
+#include <foobar2000/SDK/coreDarkMode.h>
 
 #include "dj_stretch.h"
 #include "index_dialog.h"
 #include "journey_dialog.h"
+#include "native_audio.h"
+#include "resource.h"
 #include "search.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <exception>
 #include <ostream>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
 
-DECLARE_COMPONENT_VERSION("Foo Sonic", "0.10.1", "Find similar tracks, build sonic journeys, and connect playback with DJ Stretch.");
+DECLARE_COMPONENT_VERSION("Foo Sonic", "1.0.0-rc.1", "Find similar tracks, build sonic journeys, and connect playback with DJ Stretch.");
 VALIDATE_COMPONENT_FILENAME("foo_sonic.dll");
 
 namespace {
@@ -21,8 +26,12 @@ namespace {
 constexpr GUID dj_stretch_group_id = {0x49da922d, 0x65e8, 0x48ff, {0xb2, 0x0e, 0xf8, 0x15, 0x4c, 0xad, 0x1d, 0x7d}};
 constexpr GUID dj_stretch_action_id = {0x5e9c4f30, 0xb013, 0x4da8, {0xbf, 0xd2, 0xa4, 0x98, 0x76, 0x12, 0xf0, 0xe1}};
 constexpr GUID dj_stretch_count_id = {0x03988b79, 0x062f, 0x4d61, {0x9c, 0x99, 0x71, 0x58, 0x6a, 0x25, 0x70, 0xb2}};
+constexpr GUID track_counts_action_id = {0x220eef10, 0xe539, 0x438e, {0xbc, 0xa4, 0xdb, 0x35, 0xac, 0xaf, 0x14, 0x59}};
+constexpr GUID neighbor_count_id = {0x16088fdb, 0x0740, 0x4402, {0xa6, 0x20, 0x2b, 0x4e, 0xc8, 0x78, 0x91, 0x70}};
 constexpr GUID index_status_action_id = {0x06986fc2, 0x5b28, 0x48a7, {0x93, 0xf5, 0xca, 0x69, 0xbc, 0x73, 0x1e, 0xa3}};
 constexpr GUID group_id = {0x956b7842, 0xe18c, 0x4d81, {0x94, 0x36, 0x0c, 0x05, 0xe5, 0xef, 0x1e, 0x8b}};
+constexpr GUID neighbor_menu_id = {0x8b558cfa, 0x5c70, 0x45c0, {0x92, 0x52, 0x97, 0x2d, 0x44, 0x57, 0xf6, 0x08}};
+constexpr GUID neighbor_choice_id = {0xb82ea900, 0xf183, 0x4f87, {0x8f, 0xa2, 0xf3, 0xa4, 0x72, 0xb9, 0x25, 0x69}};
 constexpr GUID action_id = {0xf35507a4, 0x9baf, 0x4157, {0xb8, 0x24, 0x3a, 0xe1, 0xaa, 0xaa, 0xf2, 0xdc}};
 constexpr GUID journey_action_id = {0x88f44d1a, 0xbdf8, 0x4d96, {0x86, 0x52, 0xbe, 0xc3, 0xb9, 0x0b, 0x54, 0xd8}};
 constexpr GUID discovery_action_id = {0xeba771d6, 0x0629, 0x47db, {0x92, 0x24, 0x35, 0x3f, 0xed, 0x48, 0x80, 0x64}};
@@ -34,6 +43,7 @@ constexpr GUID backend_id = {0x12dde044, 0x7da2, 0x4f1b, {0x82, 0x3f, 0xa9, 0x6c
 constexpr GUID database_id = {0xfeb91140, 0xe964, 0x4ffa, {0x9f, 0x17, 0x2d, 0x0c, 0x33, 0x82, 0x46, 0x31}};
 
 contextmenu_group_popup_factory group(group_id, contextmenu_groups::root, "Foo Sonic", 0);
+contextmenu_group_popup_factory neighbor_menu(neighbor_menu_id, group_id, "Similar track count", 10);
 mainmenu_group_popup_factory library_group(library_group_id, mainmenu_groups::library,
                                           mainmenu_commands::sort_priority_dontcare, "Foo Sonic");
 mainmenu_group_popup_factory playback_group(dj_stretch_group_id, mainmenu_groups::playback,
@@ -43,12 +53,143 @@ advconfig_string_factory backend("Folder containing foo_sonic", backend_id, pref
 advconfig_string_factory database("SQLite index path", database_id, preferences_id, 1, "");
 advconfig_integer_factory dj_stretch_count("DJ Stretch tracks per transition", "foo_sonic.dj_stretch_tracks",
     dj_stretch_count_id, preferences_id, 2, sonic::default_stretch_tracks, 0, sonic::max_intermediate_tracks);
+advconfig_integer_factory neighbor_count("Similar tracks per search", "foo_sonic.neighbor_count",
+    neighbor_count_id, preferences_id, 3, sonic::default_neighbor_count, 1, sonic::max_neighbor_count);
 
 bool task_active = false; // Accessed on the foobar2000 main thread.
 
 void show_error(const char* message) {
     popup_message::g_show(message, "Foo Sonic", popup_message::icon_error);
 }
+
+struct TrackCountsDialog {
+    const bool include_stretch;
+    unsigned neighbors = static_cast<unsigned>(neighbor_count.get());
+    unsigned stretch = static_cast<unsigned>(dj_stretch_count.get());
+    modal_dialog_scope modal;
+    fb2k::CCoreDarkModeHooks theme;
+    std::exception_ptr error;
+};
+
+void fill_track_counts(HWND window, int control, unsigned first, unsigned last, unsigned current) {
+    for (auto count = first; count <= last; ++count) {
+        const auto label = std::to_wstring(count);
+        if (SendDlgItemMessageW(window, control, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str())) < 0) {
+            throw std::runtime_error("Could not populate the track count choices.");
+        }
+    }
+    SendDlgItemMessageW(window, control, CB_SETCURSEL, current - first, 0);
+}
+
+INT_PTR CALLBACK track_counts_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message == WM_INITDIALOG) {
+        auto* state = reinterpret_cast<TrackCountsDialog*>(lparam);
+        SetWindowLongPtrW(window, DWLP_USER, reinterpret_cast<LONG_PTR>(state));
+        try {
+            state->modal.initialize(window);
+            state->theme.AddDialogWithControls(window);
+            fill_track_counts(window, IDC_NEIGHBOR_COUNT, 1, sonic::max_neighbor_count, state->neighbors);
+            if (state->include_stretch) {
+                fill_track_counts(window, IDC_STRETCH_COUNT, 0, sonic::max_intermediate_tracks, state->stretch);
+            }
+        } catch (...) {
+            state->error = std::current_exception();
+            EndDialog(window, IDCANCEL);
+        }
+        return TRUE;
+    }
+    if (message == WM_CLOSE || (message == WM_COMMAND && LOWORD(wparam) == IDCANCEL)) {
+        EndDialog(window, IDCANCEL);
+        return TRUE;
+    }
+    if (message != WM_COMMAND || LOWORD(wparam) != IDOK) return FALSE;
+    auto* state = reinterpret_cast<TrackCountsDialog*>(GetWindowLongPtrW(window, DWLP_USER));
+    const auto neighbors = SendDlgItemMessageW(window, IDC_NEIGHBOR_COUNT, CB_GETCURSEL, 0, 0);
+    const auto stretch = state->include_stretch
+        ? SendDlgItemMessageW(window, IDC_STRETCH_COUNT, CB_GETCURSEL, 0, 0) : 0;
+    if (neighbors != CB_ERR && stretch != CB_ERR) {
+        state->neighbors = static_cast<unsigned>(neighbors) + 1;
+        state->stretch = static_cast<unsigned>(stretch);
+        EndDialog(window, IDOK);
+    }
+    return TRUE;
+}
+
+void edit_track_counts(bool include_stretch = true) {
+    if (!ModalDialogPrologue()) return;
+    TrackCountsDialog state{include_stretch};
+    const auto dialog = include_stretch ? IDD_TRACK_COUNTS : IDD_NEIGHBOR_COUNT;
+    const auto result = DialogBoxParamW(core_api::get_my_instance(), MAKEINTRESOURCEW(dialog),
+        core_api::get_main_window(), track_counts_proc, reinterpret_cast<LPARAM>(&state));
+    if (state.error) std::rethrow_exception(state.error);
+    if (result == -1) throw std::runtime_error("Could not open the track counts dialog.");
+    if (result == IDOK) {
+        neighbor_count.set(state.neighbors);
+        if (include_stretch) dj_stretch_count.set(state.stretch);
+    }
+}
+
+constexpr std::array neighbor_presets{5u, 10u, 20u, 30u, 50u, 100u};
+
+class NeighborCountCommand : public contextmenu_item_simple {
+public:
+    explicit NeighborCountCommand(unsigned count) : count_(count) {}
+
+    GUID get_parent() override { return neighbor_menu_id; }
+    double get_sort_priority() override { return count_ ? count_ : sonic::max_neighbor_count + 1; }
+    unsigned get_num_items() override { return 1; }
+    GUID get_item_guid(unsigned) override {
+        auto guid = neighbor_choice_id;
+        guid.Data1 += count_;
+        return guid;
+    }
+    void get_item_name(unsigned, pfc::string_base& out) override {
+        out = "";
+        if (count_) out << count_ << " tracks";
+        else out = "Custom…";
+    }
+    bool get_item_description(unsigned, pfc::string_base& out) override {
+        out = "Set the result limit for both Foo Sonic similarity searches.";
+        return true;
+    }
+    bool context_get_display(unsigned index, metadb_handle_list_cref tracks, pfc::string_base& out,
+                             unsigned& flags, const GUID&) override {
+        if (!eligible(tracks)) return false;
+        const auto current = neighbor_count.get();
+        get_item_name(index, out);
+        const bool custom_selected = !count_ &&
+            std::find(neighbor_presets.begin(), neighbor_presets.end(), current) == neighbor_presets.end();
+        if (custom_selected) {
+            out = "Custom (";
+            out << current << ")…";
+        }
+        if (current == count_ || custom_selected) flags |= FLAG_CHECKED | FLAG_RADIOCHECKED;
+        return true;
+    }
+    void context_command(unsigned, metadb_handle_list_cref tracks, const GUID&) override {
+        if (!eligible(tracks)) return;
+        try {
+            if (count_) neighbor_count.set(count_);
+            else edit_track_counts(false);
+        } catch (const std::exception& error) {
+            show_error(error.what());
+        }
+    }
+
+private:
+    static bool eligible(metadb_handle_list_cref tracks) {
+        return tracks.get_count() == 1 && tracks[0]->get_subsong_index() == 0;
+    }
+    const unsigned count_;
+};
+
+service_factory_single_t<NeighborCountCommand> neighbor_five(neighbor_presets[0]);
+service_factory_single_t<NeighborCountCommand> neighbor_ten(neighbor_presets[1]);
+service_factory_single_t<NeighborCountCommand> neighbor_twenty(neighbor_presets[2]);
+service_factory_single_t<NeighborCountCommand> neighbor_thirty(neighbor_presets[3]);
+service_factory_single_t<NeighborCountCommand> neighbor_fifty(neighbor_presets[4]);
+service_factory_single_t<NeighborCountCommand> neighbor_hundred(neighbor_presets[5]);
+service_factory_single_t<NeighborCountCommand> neighbor_custom(0u);
 
 struct Configuration {
     std::filesystem::path root;
@@ -240,7 +381,7 @@ public:
     bool get_item_description(unsigned index, pfc::string_base& out) override {
         switch (index) {
             case journey: out = "Arrange the selected tracks and connect them using the Foo Sonic index."; break;
-            case discovery: out = "Find up to 20 similar tracks with more variety across artists and albums."; break;
+            case discovery: out = "Find similar tracks with more variety across artists and albums."; break;
             case index_selection: out = "Add selected files to the Foo Sonic index and reuse unchanged entries."; break;
             default: out = "Find similar tracks in the Foo Sonic index and open them in a new playlist."; break;
         }
@@ -249,7 +390,9 @@ public:
     bool context_get_display(unsigned index, metadb_handle_list_cref tracks, pfc::string_base& out,
                              unsigned& flags, const GUID&) override {
         if (!valid_selection(index, tracks)) return false;
-        get_item_name(index, out);
+        if (index == similar) out << "Find " << neighbor_count.get() << " similar tracks";
+        else if (index == discovery) out << "Discover similar tracks (up to " << neighbor_count.get() << ")";
+        else get_item_name(index, out);
         if (task_active) flags |= FLAG_DISABLED_GRAYED;
         return true;
     }
@@ -316,6 +459,7 @@ public:
                 auto [source, display] = selected_track(tracks[0], title);
                 request.seed = std::move(source);
                 request.discovery = is_discovery;
+                request.limit = static_cast<unsigned>(neighbor_count.get());
                 name = is_discovery ? "Discovery - " + display : std::move(display);
             }
             auto callback = fb2k::service_new<PlaylistSearch>(
@@ -395,7 +539,8 @@ public:
                 const auto message = "Checked " + std::to_string(examined) + " of " +
                     std::to_string(total) + " files. Indexed " + std::to_string(indexed) + ".";
                 status.set_item(message.c_str());
-            }, [&] { abort.check(); }, config_.create_index);
+            }, [&] { abort.check(); }, config_.create_index,
+            [&](const auto& directory) { sonic::serve_native_decode(directory, abort); });
         } catch (const exception_aborted&) {
             throw;
         } catch (const std::exception& error) {
@@ -412,6 +557,7 @@ public:
         }
         const auto message = "Indexed " + std::to_string(result_.indexed) +
             " new or changed files. Reused " + std::to_string(result_.unchanged) + " entries.\n" +
+            std::to_string(result_.silent) + " silent files excluded.\n" +
             std::to_string(result_.failed) + " errors during this update, " +
             std::to_string(result_.known_errors) + " existing errors, " +
             std::to_string(result_.deferred) + " unavailable or changed during indexing, " +
@@ -450,7 +596,7 @@ public:
                         const auto label = "Checked " + std::to_string(examined) + " of " +
                             std::to_string(total) + " failed files. Recovered " + std::to_string(recovered) + ".";
                         status.set_item(label.c_str());
-                    }, guard);
+                    }, guard, [&](const auto& directory) { sonic::serve_native_decode(directory, abort); });
             } else {
                 std::size_t skipped = 0;
                 report_ = sonic::read_index_status(config_.root, config_.index, [&](std::ostream& manifest) {
@@ -490,6 +636,83 @@ private:
     std::string error_;
 };
 
+class IndexCleanup : public threaded_process_callback {
+public:
+    IndexCleanup(Configuration config, const sonic::CleanupPreview* confirmed = nullptr)
+        : config_(std::move(config)), confirmed_(confirmed) {}
+
+    void run(threaded_process_status& status, abort_callback& abort) override {
+        try {
+            const auto progress = [&](std::size_t checked, std::size_t total, std::size_t) {
+                if (total) status.set_progress(checked, total);
+                const auto message = "Checked " + std::to_string(checked) + " of " + std::to_string(total) + " paths.";
+                status.set_item(message.c_str());
+            };
+            const auto guard = [&] { abort.check(); };
+            status.set_item("Checking the index and its folders");
+            if (confirmed_) {
+                result_ = sonic::apply_index_cleanup(config_.root, config_.index, *confirmed_, progress, guard);
+            } else {
+                preview_ = sonic::preview_index_cleanup(config_.root, config_.index, progress, guard);
+            }
+        } catch (const exception_aborted&) {
+            throw;
+        } catch (const std::exception& error) {
+            error_ = error.what();
+        }
+    }
+
+    sonic::CleanupPreview take_preview() {
+        if (!error_.empty()) throw std::runtime_error(error_);
+        return std::move(preview_);
+    }
+
+    sonic::CleanupResult result() const {
+        if (!error_.empty()) throw std::runtime_error(error_);
+        return result_;
+    }
+
+private:
+    const Configuration config_;
+    const sonic::CleanupPreview* confirmed_;
+    sonic::CleanupPreview preview_;
+    sonic::CleanupResult result_;
+    std::string error_;
+};
+
+std::optional<std::wstring> clean_up_index(const Configuration& config, HWND window) {
+    constexpr auto flags = threaded_process::flag_show_abort | threaded_process::flag_show_progress |
+        threaded_process::flag_show_item;
+    auto prepare = fb2k::service_new<IndexCleanup>(config);
+    if (!threaded_process::g_run_modal(prepare, flags, window, "Foo Sonic - Previewing index cleanup")) return {};
+    const auto preview = prepare->take_preview();
+    const auto protected_label = L"Unverified paths to keep (" + std::to_wstring(preview.protected_count) + L").";
+    if (preview.entries.empty()) {
+        return L"No old paths confirmed. " + protected_label;
+    }
+
+    const auto count = preview.entries.size();
+    const auto missing_label = count == 1 ? L" missing path" : L" missing paths";
+    std::wstring message = L"Remove " + std::to_wstring(count) + missing_label + L" from the Foo Sonic index?\r\n\r\n" +
+        protected_label + L" Music files stay on disk.\r\n\r\n";
+    constexpr std::size_t examples = 5;
+    for (std::size_t i = 0; i < (std::min)(count, examples); ++i) {
+        const auto& entry = preview.entries[i];
+        message += sonic::utf8_path(entry.substr(0, entry.find('\t'))).wstring() + L"\r\n";
+    }
+    if (count > examples) message += L"… and " + std::to_wstring(count - examples) + L" more.";
+    if (MessageBoxW(window, message.c_str(), L"Foo Sonic - Confirm index cleanup",
+                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return {};
+
+    auto apply = fb2k::service_new<IndexCleanup>(config, &preview);
+    if (!threaded_process::g_run_modal(apply, flags, window, "Foo Sonic - Cleaning up old paths")) {
+        return L"Cleanup stopped. The index status was refreshed.";
+    }
+    const auto result = apply->result();
+    return L"Index entries removed (" + std::to_wstring(result.removed) + L"). Paths skipped (" +
+        std::to_wstring(preview.protected_count + result.retained) + L").";
+}
+
 void open_index_status(const Configuration& config) {
     constexpr auto flags = threaded_process::flag_show_abort | threaded_process::flag_show_progress |
         threaded_process::flag_show_item;
@@ -507,6 +730,9 @@ void open_index_status(const Configuration& config) {
                 return std::nullopt;
             }
             return callback->summary();
+        },
+        [&](HWND window) {
+            return clean_up_index(config, window);
         });
 }
 
@@ -520,7 +746,7 @@ public:
     }
     bool get_description(t_uint32 index, pfc::string_base& out) override {
         out = index == 0 ? "Update the existing Foo Sonic index using the foobar2000 media library."
-            : "View index coverage and retry previously failed files.";
+            : "View index coverage, retry failed files or clean up old paths.";
         return true;
     }
     bool get_display(t_uint32 index, pfc::string_base& out, t_uint32& flags) override {
@@ -551,22 +777,31 @@ public:
 mainmenu_commands_factory_t<IndexCommand> index_command;
 
 class StretchCommand : public mainmenu_commands {
+    enum Command { stretch, track_counts };
+
 public:
     GUID get_parent() override { return dj_stretch_group_id; }
-    t_uint32 get_command_count() override { return 1; }
-    GUID get_command(t_uint32) override { return dj_stretch_action_id; }
-    void get_name(t_uint32, pfc::string_base& out) override { out = "DJ Stretch"; }
-    bool get_description(t_uint32, pfc::string_base& out) override {
-        out = "Toggle sonic transitions between tracks during normal playback.";
+    t_uint32 get_command_count() override { return 2; }
+    GUID get_command(t_uint32 index) override { return index == stretch ? dj_stretch_action_id : track_counts_action_id; }
+    void get_name(t_uint32 index, pfc::string_base& out) override {
+        out = index == stretch ? "DJ Stretch" : "Track counts…";
+    }
+    bool get_description(t_uint32 index, pfc::string_base& out) override {
+        out = index == stretch ? "Toggle sonic transitions between tracks during normal playback."
+            : "Choose the number of tracks for similarity searches and DJ Stretch.";
         return true;
     }
     bool get_display(t_uint32 index, pfc::string_base& out, t_uint32& flags) override {
         get_name(index, out);
-        flags = sonic::dj_stretch_enabled() ? flag_checked : 0;
+        flags = index == stretch && sonic::dj_stretch_enabled() ? flag_checked : 0;
         return true;
     }
-    void execute(t_uint32, ctx_t) override {
+    void execute(t_uint32 index, ctx_t) override {
         try {
+            if (index == track_counts) {
+                edit_track_counts();
+                return;
+            }
             sonic::SearchRequest request;
             if (!sonic::dj_stretch_enabled()) {
                 auto config = configuration();

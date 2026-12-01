@@ -13,7 +13,7 @@ from time import monotonic
 
 import numpy as np
 
-from .audio import DIMENSIONS, PIPELINE_ID, Embedder, TrackError
+from .audio import DIMENSIONS, PIPELINE_ID, Embedder, SilentTrack, TrackError
 
 
 AUDIO_EXTENSIONS = {
@@ -114,6 +114,11 @@ def open_catalog(path: Path, write: bool = False, *, create: bool = True):
         if version != 1 or conn.execute("SELECT id FROM pipeline").fetchall() != [(PIPELINE_ID,)]:
             raise ValueError("Incompatible catalogue. Use a separate database for this pipeline.")
         if write:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS silent_tracks (
+                    path_key TEXT PRIMARY KEY, path TEXT NOT NULL, mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL
+                ) WITHOUT ROWID
+            """)
             conn.commit()
             conn.execute("PRAGMA journal_mode = WAL")
         yield conn
@@ -130,13 +135,36 @@ def lookup(conn: sqlite3.Connection, key: str):
 def analyze(embedder: Embedder, track: Track):
     try:
         vector = embedder.embed(track.path).astype("<f4", copy=False).tobytes()
+    except SilentTrack as exc:
+        return track, None, exc
     except (TrackError, OSError) as exc:
         return track, None, str(exc)
     return track, vector, None
 
 
-def save_results(conn: sqlite3.Connection, results, *, only_errors=False) -> tuple[int, int, int]:
-    saved = failed = deferred = 0
+def catalogue_counts(conn: sqlite3.Connection) -> tuple[int, int, int]:
+    if has_silence_table(conn):
+        return conn.execute("""
+            SELECT count(embedding), count(error), (SELECT count(*) FROM silent_tracks) FROM tracks
+        """).fetchone()
+    return conn.execute("SELECT count(embedding), count(error), 0 FROM tracks").fetchone()
+
+
+def has_silence_table(conn: sqlite3.Connection) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'silent_tracks'"
+    ).fetchone() is not None
+
+
+def cached_silence(conn: sqlite3.Connection, track: Track) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM silent_tracks WHERE path_key = ? AND mtime_ns = ? AND size = ?",
+        (track.key, track.mtime_ns, track.size),
+    ).fetchone() is not None
+
+
+def save_results(conn: sqlite3.Connection, results, *, only_errors=False) -> tuple[int, int, int, int]:
+    saved = failed = deferred = silent = 0
     with conn:
         conn.execute("BEGIN IMMEDIATE")
         for track, vector, error in results:
@@ -148,6 +176,27 @@ def save_results(conn: sqlite3.Connection, results, *, only_errors=False) -> tup
                 continue
             if not unchanged:
                 log(f"Changed during indexing, will retry: {track.path}")
+                deferred += 1
+                continue
+            if isinstance(error, SilentTrack):
+                if only_errors:
+                    accepted = conn.execute(
+                        "DELETE FROM tracks WHERE path_key = ? AND error IS NOT NULL", (track.key,)
+                    ).rowcount
+                else:
+                    conn.execute("""
+                        DELETE FROM tracks WHERE path_key = ? AND
+                            (mtime_ns <> ? OR size <> ? OR error IS NOT NULL)
+                    """, (track.key, track.mtime_ns, track.size))
+                    accepted = lookup(conn, track.key) is None
+                if accepted:
+                    conn.execute("INSERT OR REPLACE INTO silent_tracks VALUES (?, ?, ?, ?)",
+                                 (track.key, str(track.path), track.mtime_ns, track.size))
+                    silent += 1
+                else:
+                    deferred += 1
+                continue
+            if cached_silence(conn, track):
                 deferred += 1
                 continue
             if only_errors:
@@ -167,12 +216,14 @@ def save_results(conn: sqlite3.Connection, results, *, only_errors=False) -> tup
                 """, (track.key, str(track.path), track.mtime_ns, track.size, vector, error))
             if cursor.rowcount == 0:
                 deferred += 1
-            elif error is None:
+                continue
+            conn.execute("DELETE FROM silent_tracks WHERE path_key = ?", (track.key,))
+            if error is None:
                 saved += 1
             else:
                 failed += 1
                 log(f"Failed: {track.path}: {error}")
-    return saved, failed, deferred
+    return saved, failed, deferred, silent
 
 
 def index(
@@ -196,7 +247,7 @@ def index_paths(
 ) -> dict:
     stats = {
         "examined": 0, "indexed": 0, "failed": 0, "unchanged": 0,
-        "known_errors": 0, "deferred": 0,
+        "known_errors": 0, "deferred": 0, "silent": 0,
     }
     started = last_report = monotonic()
 
@@ -215,6 +266,9 @@ def index_paths(
                 if track.key in pending or (only_errors and (row is None or row[3] is None)):
                     stats["unchanged"] += 1
                     continue
+                if row is None and cached_silence(conn, track):
+                    stats["unchanged"] += 1
+                    continue
                 if row and row[:2] == (track.mtime_ns, track.size):
                     if row[3] is None:
                         stats["unchanged"] += 1
@@ -229,10 +283,11 @@ def index_paths(
                 pool.shutdown(wait=False, cancel_futures=True)
                 raise
             if results:
-                saved, failed, deferred = save_results(conn, results, only_errors=only_errors)
+                saved, failed, deferred, silent = save_results(conn, results, only_errors=only_errors)
                 stats["indexed"] += saved
                 stats["failed"] += failed
                 stats["deferred"] += deferred
+                stats["silent"] += silent
             if monotonic() - last_report >= 5:
                 log(f'{stats["examined"]} examined, {stats["indexed"]} indexed, {stats["failed"]} failed')
                 if on_progress is not None:

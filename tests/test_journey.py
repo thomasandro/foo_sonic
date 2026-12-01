@@ -1,4 +1,5 @@
 from pathlib import Path
+from subprocess import CompletedProcess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -8,7 +9,7 @@ import numpy as np
 from foo_sonic.audio import DIMENSIONS
 from foo_sonic.catalog import Track, open_catalog, save_results
 from foo_sonic.foobar_bridge import journey_plan
-from foo_sonic.journey import find_journey, plan_journey
+from foo_sonic.journey import audio_tags, find_journey, plan_journey, song_key
 
 
 class JourneyTests(unittest.TestCase):
@@ -59,6 +60,97 @@ class JourneyTests(unittest.TestCase):
         first, _, last = self.indexed_tracks(3)
         with self.assertRaisesRegex(ValueError, "only 1 of 2 requested tracks"):
             plan_journey(self.database, [first, last], [2], Path())
+
+    def test_song_keys_group_takes_live_versions_and_keep_distinct_titles(self):
+        takes = (
+            "Reel 4: Loose [take 13]", "Reel 4 - Loose [take 14]", "Reel 3: Loose [take 5]",
+            "Loose (Take 1) [I'm Loose - False Start]", "Loose (Live at the Whisky)", "Loose (2010 Remaster)",
+        )
+        self.assertEqual(
+            {song_key({"artist": "The Stooges", "title": title}, Path()) for title in takes},
+            {("thestooges", "loose")},
+        )
+        self.assertEqual(
+            song_key({"artist": "The Stooges"}, Path("2.21. Reel 4- Loose [take 13].mp3")),
+            ("thestooges", "loose"),
+        )
+        self.assertEqual(song_key({"artist": "The Stooges", "title": "Loose (Part II)"}, Path()),
+                         ("thestooges", "loosepartii"))
+        self.assertEqual(song_key({"artist": "Different Artist", "title": "Loose"}, Path()),
+                         ("differentartist", "loose"))
+        self.assertEqual(
+            song_key({"artist": "The Stooges", "title": "Loose - Part II [Take 2]"}, Path()),
+            ("thestooges", "loosepartii"),
+        )
+
+    def test_legacy_and_utf8_tags_identify_the_same_song(self):
+        legacy, utf8 = self.indexed_tracks(2)
+        first = b'{"format":{"tags":{"artist":"Blue \xd6yster Cult","title":"Dominance And Submission"}}}'
+        second = '{"format":{"tags":{"artist":"Blue Öyster Cult","title":"Dominance And Submission"}}}'.encode("utf-8")
+        with patch("foo_sonic.journey.subprocess.run", side_effect=[
+                CompletedProcess([], 0, stdout=first), CompletedProcess([], 0, stdout=second)]) as probe:
+            left = audio_tags(legacy, "ffprobe")
+            right = audio_tags(utf8, "ffprobe")
+        self.assertIn("json=string_validation=ignore", probe.call_args.args[0])
+        self.assertEqual(left, right)
+        self.assertEqual(song_key(left, legacy), ("blueöystercult", "dominanceandsubmission"))
+        with patch("foo_sonic.journey.audio_tags", side_effect=[left, right]):
+            with self.assertRaisesRegex(ValueError, "Choose one version of each song"):
+                plan_journey(self.database, [legacy, utf8], [0], Path())
+
+    def test_multiple_takes_in_one_gap_are_replaced(self):
+        files = self.indexed_tracks(13)
+        first, repeated, replacement = files[3], files[8], files[9]
+        metadata = {
+            first: {"artist": "The Stooges", "title": "Reel 4: Loose [take 13]"},
+            repeated: {"artist": "The Stooges", "title": "Reel 4: Loose [take 14]"},
+            replacement: {"artist": "The Stooges", "title": "T.V. Eye"},
+        }
+        duration_file = self.database.with_name("durations.txt")
+        duration_file.write_text("".join(f"{60 if track in metadata else 90}\t{track}\n" for track in files),
+                                 encoding="utf-8")
+        with patch("foo_sonic.journey.audio_tags", side_effect=lambda path, *_: metadata.get(path, {})):
+            route = plan_journey(self.database, [files[0], files[-1]], [2], Path(),
+                                 bounds=(60, 60), duration_file=duration_file)
+        self.assertEqual(route, [files[0], first, replacement, files[-1]])
+
+    def test_a_song_occurs_once_across_the_whole_journey_in_fixed_and_auto_modes(self):
+        files = self.indexed_tracks(13)
+        stops = [files[0], files[6], files[12]]
+        first, repeated, replacement = files[3], files[9], files[10]
+        metadata = {
+            first: {"artist": "The Stooges", "title": "Reel 4: Loose [take 13]"},
+            repeated: {"artist": "The Stooges", "title": "Reel 3: Loose [take 5]"},
+            replacement: {"artist": "Another Artist", "title": "Loose"},
+        }
+        duration_file = self.database.with_name("durations.txt")
+        duration_file.write_text("".join(f"{60 if track in metadata else 90}\t{track}\n" for track in files),
+                                 encoding="utf-8")
+        with patch("foo_sonic.journey.audio_tags", side_effect=lambda path, *_: metadata.get(path, {})):
+            for auto_max in (None, 1):
+                with self.subTest(auto_max=auto_max):
+                    route = plan_journey(self.database, stops, [1, 1], Path(), auto_max=auto_max,
+                                         bounds=(60, 60), duration_file=duration_file)
+                    self.assertEqual(route, [stops[0], first, stops[1], replacement, stops[2]])
+
+    def test_future_stop_versions_are_excluded_and_duplicate_stops_are_reported(self):
+        files = self.indexed_tracks(13)
+        stops = [files[0], files[6], files[12]]
+        repeated, replacement, later_stop = files[3], files[4], stops[2]
+        metadata = {
+            repeated: {"artist": "The Stooges", "title": "Loose (Take 4)"},
+            later_stop: {"artist": "The Stooges", "title": "Loose"},
+        }
+        duration_file = self.database.with_name("durations.txt")
+        duration_file.write_text(
+            "".join(f"{60 if track in (repeated, replacement) else 90}\t{track}\n" for track in files),
+            encoding="utf-8",
+        )
+        with patch("foo_sonic.journey.audio_tags", side_effect=lambda path, *_: metadata.get(path, {})):
+            route = plan_journey(self.database, stops, [1, 0], Path(), bounds=(60, 60), duration_file=duration_file)
+            self.assertEqual(route, [stops[0], replacement, *stops[1:]])
+            with self.assertRaisesRegex(ValueError, "Choose one version of each song"):
+                plan_journey(self.database, [repeated, later_stop], [0], Path())
 
     def test_plan_bridge_handles_unicode_and_zero_length_gaps(self):
         files = self.indexed_tracks(3)

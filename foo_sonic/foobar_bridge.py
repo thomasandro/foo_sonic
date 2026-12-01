@@ -9,7 +9,7 @@ import sys
 import traceback
 
 
-def index_library(database: Path, manifest: Path, output: Path, *, create=False) -> None:
+def index_library(database: Path, manifest: Path, output: Path, *, create=False, fallback=None) -> None:
     from .audio import Embedder
     from .catalog import AUDIO_EXTENSIONS, index_paths, open_catalog
 
@@ -26,18 +26,18 @@ def index_library(database: Path, manifest: Path, output: Path, *, create=False)
             else:
                 skipped += 1
 
-    embedder = Embedder(Path("data/musicnn_embedding.onnx"))
+    embedder = Embedder(Path("data/musicnn_embedding.onnx"), fallback=fallback)
     with manifest.open(encoding="utf-8-sig") as stream, open_catalog(database, write=True, create=create) as connection:
         totals = index_paths(connection, audio_paths(stream), embedder, workers=4, retry_errors=False)
     fields = ("examined", "indexed", "unchanged", "failed", "known_errors", "deferred")
     with output.open("x", encoding="ascii") as summary:
-        print(*(totals[field] for field in fields), skipped, file=summary)
+        print(*(totals[field] for field in fields), skipped, totals["silent"], file=summary)
 
 
 def index_status(database: Path, manifest: Path, output: Path) -> None:
     from contextlib import closing
     from itertools import batched
-    from .catalog import AUDIO_EXTENSIONS, open_catalog, path_key
+    from .catalog import AUDIO_EXTENSIONS, catalogue_counts, has_silence_table, open_catalog, path_key
 
     skipped = 0
 
@@ -57,13 +57,20 @@ def index_status(database: Path, manifest: Path, output: Path) -> None:
         conn.execute("CREATE TEMP TABLE library_paths (key TEXT PRIMARY KEY) WITHOUT ROWID")
         for batch in batched(library_keys(stream), 4096):
             conn.executemany("INSERT OR IGNORE INTO library_paths VALUES (?)", batch)
+        silent = library_silent = 0
         if exists:
             # Count and list within the same snapshot while other batches may be committed.
-            indexed, failed = conn.execute("SELECT count(embedding), count(error) FROM tracks").fetchone()
+            indexed, failed, silent = catalogue_counts(conn)
             library_indexed, library_failed, pending = conn.execute("""
                 SELECT count(t.id) - count(t.error), count(t.error), count(*) - count(t.id)
                 FROM library_paths l LEFT JOIN tracks t ON t.path_key = l.key
             """).fetchone()
+            if has_silence_table(conn):
+                library_silent, = conn.execute("""
+                    SELECT count(*) FROM library_paths l JOIN silent_tracks s ON s.path_key = l.key
+                    WHERE NOT EXISTS (SELECT 1 FROM tracks t WHERE t.path_key = l.key)
+                """).fetchone()
+                pending -= library_silent
             errors = conn.execute(
                 "SELECT path, error FROM tracks WHERE error IS NOT NULL ORDER BY id LIMIT 500"
             ).fetchall()
@@ -74,6 +81,7 @@ def index_status(database: Path, manifest: Path, output: Path) -> None:
 
     with output.open("x", encoding="utf-8", newline="\n") as summary:
         print(int(exists), indexed, failed, library_indexed, library_failed, pending, skipped, len(errors),
+              silent, library_silent,
               file=summary)
         for filename, reason in errors:
             path = Path(filename)
@@ -87,7 +95,7 @@ def index_status(database: Path, manifest: Path, output: Path) -> None:
             print(int(available), safe_path, safe_reason, sep="\t", file=summary)
 
 
-def retry_failed(database: Path, output: Path) -> None:
+def retry_failed(database: Path, output: Path, *, fallback=None) -> None:
     from .audio import Embedder
     from .catalog import index_paths, open_catalog
 
@@ -95,18 +103,20 @@ def retry_failed(database: Path, output: Path) -> None:
         conn.execute("CREATE TEMP TABLE retry_queue AS SELECT path FROM tracks WHERE error IS NOT NULL")
         total, = conn.execute("SELECT count(*) FROM retry_queue").fetchone()
         print("Retry progress", total, 0, 0, flush=True)
-        indexed = failed = deferred = unchanged = 0
+        indexed = failed = deferred = unchanged = silent = 0
         if total:
             paths = (Path(path) for path, in conn.execute("SELECT path FROM retry_queue"))
             stats = index_paths(
-                conn, paths, Embedder(Path("data/musicnn_embedding.onnx")), workers=4, retry_errors=True,
+                conn, paths, Embedder(Path("data/musicnn_embedding.onnx"), fallback=fallback), workers=4, retry_errors=True,
                 only_errors=True, on_progress=lambda examined, indexed: print(
                     "Retry progress", total, examined, indexed, flush=True
                 ),
             )
-            indexed, failed, deferred, unchanged = (stats[key] for key in ("indexed", "failed", "deferred", "unchanged"))
+            indexed, failed, deferred, unchanged, silent = (
+                stats[key] for key in ("indexed", "failed", "deferred", "unchanged", "silent")
+            )
     with output.open("x", encoding="ascii") as summary:
-        print(total, indexed, failed, deferred, unchanged, file=summary)
+        print(total, indexed, failed, deferred, unchanged, silent, file=summary)
 
 
 def journey_plan(database: Path, manifest: Path, model: Path, *,
@@ -136,10 +146,14 @@ def main() -> None:
     action.add_argument("--index", action="store_true")
     action.add_argument("--index-status", action="store_true")
     action.add_argument("--retry-failed", action="store_true")
+    action.add_argument("--preview-cleanup", action="store_true")
+    action.add_argument("--apply-cleanup", action="store_true")
     action.add_argument("--journey", type=Path, metavar="DESTINATION")
     action.add_argument("--journey-plan", action="store_true")
     action.add_argument("--discover", action="store_true")
     parser.add_argument("--create-index", action="store_true")
+    parser.add_argument("--native-decoder", type=Path)
+    parser.add_argument("--limit", type=int)
     parser.add_argument("--min-duration", type=int)
     parser.add_argument("--max-duration", type=int)
     parser.add_argument("--duration-metadata", type=Path)
@@ -153,12 +167,22 @@ def main() -> None:
         parser.error("--auto-max requires --journey-plan")
     with args.log.open("w", encoding="utf-8") as log, redirect_stdout(log), redirect_stderr(log):
         try:
+            fallback = None
+            if args.native_decoder is not None:
+                from .native_audio import NativeDecoder
+
+                fallback = NativeDecoder(args.native_decoder)
             if args.index:
-                index_library(args.database, args.input, args.output, create=args.create_index)
+                index_library(args.database, args.input, args.output, create=args.create_index, fallback=fallback)
             elif args.index_status:
                 index_status(args.database, args.input, args.output)
             elif args.retry_failed:
-                retry_failed(args.database, args.output)
+                retry_failed(args.database, args.output, fallback=fallback)
+            elif args.preview_cleanup or args.apply_cleanup:
+                from .cleanup import apply_cleanup, preview_cleanup
+
+                cleanup = preview_cleanup if args.preview_cleanup else apply_cleanup
+                cleanup(args.database, args.output, args.input)
             elif args.journey or args.journey_plan:
                 from .audio import TrackError
                 from .catalog import write_playlist
@@ -182,6 +206,8 @@ def main() -> None:
                 ]
                 if args.discover:
                     sys.argv.append("--discover")
+                if args.limit is not None:
+                    sys.argv.extend(("--limit", str(args.limit)))
                 runpy.run_module("foo_sonic", run_name="__main__", alter_sys=True)
         except Exception:
             traceback.print_exc()

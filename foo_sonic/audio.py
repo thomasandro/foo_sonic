@@ -4,8 +4,10 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import re
 import shutil
 import subprocess
+import sys
 from tempfile import NamedTemporaryFile
 from urllib.error import URLError
 from urllib.request import urlopen
@@ -23,6 +25,8 @@ DIMENSIONS = 200
 PIPELINE_ID = f"musicnn-v5-patches-v1:{MODEL_SHA256}"
 SAMPLE_RATE = 16_000
 CLIP_SECONDS = 9
+AUDIBLE_PEAK = 1e-5
+SILENCE_PEAK_DB = -140
 FFT_SIZE = 512
 HOP = 256
 PATCH_FRAMES = 187
@@ -31,6 +35,10 @@ MEL_BANDS = 96
 
 class TrackError(Exception):
     """A file could not yield an embedding."""
+
+
+class SilentTrack(TrackError):
+    """A complete decode confirmed silence on every channel."""
 
 
 def model_bytes(path: Path) -> bytes:
@@ -65,7 +73,7 @@ def download_model(path: Path) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def run_decoder(args: list[str]) -> bytes:
+def run_decoder(args: list[str], *, stderr=False) -> bytes:
     try:
         result = subprocess.run(
             args, capture_output=True, timeout=60, check=True,
@@ -76,7 +84,7 @@ def run_decoder(args: list[str]) -> bytes:
     except subprocess.CalledProcessError as exc:
         message = exc.stderr.decode("utf-8", "replace").strip()
         raise TrackError(message[-1000:] or f"Decoder exited with code {exc.returncode}.") from exc
-    return result.stdout
+    return result.stderr if stderr else result.stdout
 
 
 def clip_ranges(duration: float | None) -> list[tuple[float, int]]:
@@ -105,6 +113,22 @@ def decoder_binary(name: str) -> str | None:
     return shutil.which(name)
 
 
+def read_pcm(command: list[str], channels=1) -> np.ndarray:
+    decoded = run_decoder([
+        *command, "-ac", str(channels), "-ar", str(SAMPLE_RATE), "-f", "f32le", "pipe:1",
+    ])
+    return np.frombuffer(decoded, dtype="<f4")
+
+
+def strongest_channel(clips: list[np.ndarray], channels: int) -> list[np.ndarray]:
+    # Keep one channel across the excerpts so their sound is comparable.
+    frames = [clip.reshape(-1, channels) for clip in clips]
+    energy = sum((np.einsum("ij,ij->j", clip, clip, dtype=np.float64) for clip in frames),
+                 np.zeros(channels))
+    channel = np.argmax(np.where(np.isfinite(energy), energy, -np.inf))
+    return [clip[:, channel].copy() for clip in frames]
+
+
 class Decoder:
     def __init__(self) -> None:
         self.ffmpeg = decoder_binary("ffmpeg")
@@ -112,23 +136,25 @@ class Decoder:
         if not self.ffmpeg or not self.ffprobe:
             raise ValueError("FFmpeg and FFprobe must be available on PATH.")
 
-    def duration(self, path: Path, *, force_mp3: bool = False) -> float | None:
-        input_options = ["-f", "mp3"] if force_mp3 else []
-        details = json.loads(run_decoder([
+    def probe(self, path: Path, input_options: list[str]) -> dict:
+        return json.loads(run_decoder([
             self.ffprobe, "-v", "error", "-protocol_whitelist", "file,pipe",
-            "-select_streams", "a:0", "-show_entries", "stream=duration:format=duration",
+            "-select_streams", "a:0", "-show_entries", "stream=duration,channels:format=duration",
             "-of", "json", *input_options, str(path),
         ]))
-        return duration_from_probe(details)
 
     def clips(self, path: Path) -> list[np.ndarray]:
         try:
             return self._decode_clips(path)
+        except SilentTrack:
+            raise
         except TrackError as automatic_error:
             if path.suffix.lower() != ".mp3":
                 raise
             try:
                 return self._decode_clips(path, force_mp3=True)
+            except SilentTrack:
+                raise
             except TrackError as forced_error:
                 raise TrackError(
                     f"Automatic input format: {automatic_error}\n"
@@ -137,18 +163,50 @@ class Decoder:
 
     def _decode_clips(self, path: Path, *, force_mp3: bool = False) -> list[np.ndarray]:
         input_options = ["-f", "mp3"] if force_mp3 else []
-        clips = []
-        for start, length in clip_ranges(self.duration(path, force_mp3=force_mp3)):
-            decoded = run_decoder([
+        details = self.probe(path, input_options)
+        ranges = clip_ranges(duration_from_probe(details))
+        commands = [
+            [
                 self.ffmpeg, "-hide_banner", "-v", "error", "-nostdin",
                 "-protocol_whitelist", "file,pipe", "-ss", f"{start:.6f}",
                 "-threads", "1", *input_options, "-i", str(path), "-map", "0:a:0", "-t", str(length),
-                "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "f32le", "pipe:1",
-            ])
-            clips.append(np.frombuffer(decoded, dtype="<f4"))
+            ]
+            for start, length in ranges
+        ]
+        clips = [read_pcm(command) for command in commands]
         if not any(clip.size for clip in clips):
             raise TrackError("Decoder produced no audio samples.")
+        if audible_clips(clips):
+            return clips
+        if self.is_silent(path, input_options):
+            raise SilentTrack("Silent on all channels throughout the track.")
+        channels = (details.get("streams") or [{}])[0].get("channels", 0)
+        if 1 < channels <= 32:
+            return strongest_channel([read_pcm(command, channels) for command in commands], channels)
         return clips
+
+    def is_silent(self, path: Path, input_options: list[str]) -> bool:
+        # Measure the original channels through EOF, including gaps between excerpts.
+        stats = run_decoder([
+            self.ffmpeg, "-hide_banner", "-nostats", "-v", "info", "-xerror", "-nostdin",
+            "-protocol_whitelist", "file,pipe", "-threads", "1", *input_options, "-i", str(path),
+            "-map", "0:a:0", "-af",
+            "aformat=sample_fmts=flt,"
+            "astats=measure_perchannel=none:measure_overall=Peak_level+Number_of_samples+Number_of_NaNs+Number_of_Infs",
+            "-f", "null", "-",
+        ], stderr=True).decode("utf-8", "replace")
+        values = dict(re.findall(r"\[Parsed_astats_\d+ @ [^\]]+\] ([^:\r\n]+): (\S+)", stats))
+        try:
+            return (float(values["Number of samples"]) > 0
+                    and float(values["Number of NaNs"]) == float(values["Number of Infs"]) == 0
+                    and float(values["Peak level dB"]) <= SILENCE_PEAK_DB)
+        except (KeyError, ValueError):
+            return False
+
+
+def audible_clips(clips: list[np.ndarray]) -> list[np.ndarray]:
+    return [pcm for pcm in clips if pcm.size and np.isfinite(pcm).all()
+            and np.max(np.abs(pcm)) > AUDIBLE_PEAK]
 
 
 def mel_filterbank() -> np.ndarray:
@@ -183,7 +241,7 @@ def log_mel_patches(pcm: np.ndarray) -> np.ndarray:
 
 
 class Embedder:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, fallback=None) -> None:
         import onnxruntime as ort
 
         data = model_bytes(path)
@@ -196,14 +254,29 @@ class Embedder:
             raise ValueError(f"Unexpected MusiCNN input: {[item.shape for item in inputs]}")
         self.input_name = inputs[0].name
         self.decoder = Decoder()
+        self.fallback = fallback
 
     def embed(self, path: Path) -> np.ndarray:
-        patches = []
-        for pcm in self.decoder.clips(path):
-            if pcm.size and np.isfinite(pcm).all() and np.max(np.abs(pcm)) > 1e-5:
-                patches.append(log_mel_patches(pcm))
-        if not patches:
-            raise TrackError("No audible audio was decoded.")
+        native = False
+        try:
+            clips = audible_clips(self.decoder.clips(path))
+            if not clips:
+                raise TrackError("No audible audio was found in the FFmpeg excerpts.")
+        except SilentTrack:
+            raise
+        except (TrackError, OSError) as primary_error:
+            if self.fallback is None:
+                raise
+            try:
+                clips = audible_clips(self.fallback.clips(path, self.decoder.ffmpeg))
+                if not clips:
+                    raise TrackError("No audible mono audio was decoded.")
+            except SilentTrack:
+                raise
+            except (TrackError, OSError) as fallback_error:
+                raise TrackError(f"FFmpeg: {primary_error}\nfoobar2000: {fallback_error}") from fallback_error
+            native = True
+        patches = [log_mel_patches(pcm) for pcm in clips]
         batch = np.concatenate(patches).astype(np.float32, copy=False)
         output, = self.session.run(None, {self.input_name: batch})
         if output.shape != (len(batch), DIMENSIONS):
@@ -212,4 +285,6 @@ class Embedder:
         norm = np.linalg.norm(vector)
         if not np.isfinite(norm) or norm <= 0:
             raise TrackError("MusiCNN returned an invalid vector.")
+        if native:
+            print(f"Recovered with foobar2000 decoder: {path}", file=sys.stderr, flush=True)
         return vector / norm
