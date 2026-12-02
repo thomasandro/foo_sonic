@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <locale>
 #include <stdexcept>
 #include <vector>
 
@@ -26,6 +27,13 @@ std::string decode(const fs::path& request, abort_callback& abort) {
     std::getline(source, filename);
     if (filename.find('\0') != std::string::npos || !utf8_path(filename).is_absolute()) {
         throw std::runtime_error("The foobar2000 decoder requires an absolute file path.");
+    }
+    // Older engines send only the path. New engines also send the Opus output gain.
+    double gain = 1.0;
+    source.imbue(std::locale::classic());
+    if (source.peek() != std::char_traits<char>::eof() &&
+        (!(source >> gain) || !std::isfinite(gain) || gain <= 0)) {
+        throw std::runtime_error("Invalid gain in the native decoder request.");
     }
 
     pfc::string8 canonical;
@@ -55,7 +63,7 @@ std::string decode(const fs::path& request, abort_callback& abort) {
                 chunk_peak = std::max(chunk_peak, static_cast<double>(std::abs(samples[i])));
             }
             peak = std::max(peak, chunk_peak);
-            if (peak <= audible_peak) continue;
+            if (peak * gain <= audible_peak) continue;
             // Start the fallback excerpt at the first audible block, including hidden tracks.
             rate = chunk.get_srate();
             channels = chunk.get_channels();
@@ -69,8 +77,8 @@ std::string decode(const fs::path& request, abort_callback& abort) {
         }
         const auto size = std::min(sample_count, target - written);
         converted.resize(size);
-        std::transform(samples, samples + size, converted.begin(), [](audio_sample sample) {
-            return static_cast<float>(sample);
+        std::transform(samples, samples + size, converted.begin(), [gain](audio_sample sample) {
+            return static_cast<float>(sample * gain);
         });
         if (!std::all_of(converted.begin(), converted.end(), [](float value) { return std::isfinite(value); })) {
             throw std::runtime_error("Non-finite PCM from foobar2000.");
@@ -85,7 +93,7 @@ std::string decode(const fs::path& request, abort_callback& abort) {
         if (!pcm) throw std::runtime_error("Could not finish the foobar2000 excerpt.");
         return "audio " + std::to_string(rate) + " " + std::to_string(channels);
     }
-    if (has_samples && peak <= silence_peak) return "silent";
+    if (has_samples && peak * gain <= silence_peak) return "silent";
     throw std::runtime_error(has_samples ? "No usable audio in the foobar2000 decode."
                                          : "foobar2000 decoded no audio samples.");
 }

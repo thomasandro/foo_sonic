@@ -10,15 +10,32 @@ import numpy as np
 from .audio import CLIP_SECONDS, SilentTrack, TrackError, audible_clips, read_pcm, strongest_channel
 
 
+def _opus_output_gain(path: Path) -> float:
+    with path.open("rb") as source:
+        page = source.read(27)
+        if len(page) != 27 or page[:5] != b"OggS\x00" or page[5] & 3 != 2 or not page[26]:
+            return 1.0
+        segments = source.read(page[26])
+        if len(segments) != page[26] or segments[0] < 19:
+            return 1.0
+        header = source.read(19)
+    if len(header) != 19 or not header.startswith(b"OpusHead"):
+        return 1.0
+    # RFC 7845 stores the signed output gain in units of 1/256 dB.
+    gain = int.from_bytes(header[16:18], "little", signed=True)
+    return 10 ** (gain / (20 * 256))
+
+
 class NativeDecoder:
     def __init__(self, directory: Path) -> None:
         self.directory = directory
 
     def clips(self, path: Path, ffmpeg: str) -> list[np.ndarray]:
+        gain = _opus_output_gain(path)
         with TemporaryDirectory(prefix="decode-", dir=self.directory, ignore_cleanup_errors=True) as temporary:
             request = Path(temporary)
             pending = request / "pending.txt"
-            pending.write_text(str(path.absolute()), encoding="utf-8")
+            pending.write_text(f"{path.absolute()}\n{gain:.17g}\n", encoding="utf-8", newline="\n")
             os.replace(pending, request / "request.txt")
             response = request / "response.txt"
             # At most four Python workers queue requests, served one at a time.
