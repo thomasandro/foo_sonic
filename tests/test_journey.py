@@ -159,6 +159,33 @@ class JourneyTests(unittest.TestCase):
         manifest.write_text("".join(f"0\t{track}\n" for track in playlist_order), encoding="utf-8")
         self.assertEqual(journey_plan(self.database, manifest, Path()), playlist_order)
 
+    def test_plan_bridge_skips_played_intermediates_and_recognized_versions(self):
+        files = self.indexed_tracks(13)
+        first, finish = files[0], files[-1]
+        played, version, replacement = files[6], files[5], files[9]
+        prior_recording = files[1]
+        manifest = self.database.with_name("manifest.txt")
+        duration_file = self.database.with_name("durations.txt")
+        duration_file.write_text(
+            "".join(f"{60 if track in (played, version, replacement) else 90}\t{track}\n" for track in files),
+            encoding="utf-8",
+        )
+        plan = f"1\t{first}\n0\t{finish}\n"
+        history = f"played\t{played}\t\t\n"
+        tags = {version: {"artist": "The Stooges", "title": "Loose [Take 2]"}}
+        with patch("foo_sonic.journey.audio_tags", side_effect=lambda path, *_: tags.get(path, {})):
+            for auto_max in (None, 1):
+                with self.subTest(auto_max=auto_max):
+                    options = dict(auto_max=auto_max, maximum=60, duration_file=duration_file)
+                    for excluded, wanted in (
+                        ("", played),
+                        (history, version),
+                        (history + f"played\t{prior_recording}\tThe Stooges\tLoose\n", replacement),
+                    ):
+                        manifest.write_text(plan + excluded, encoding="utf-8")
+                        route = journey_plan(self.database, manifest, Path(), **options)
+                        self.assertEqual(route, [first, wanted, finish])
+
     def test_duration_filter_is_global_and_keeps_selected_tracks(self):
         files = self.indexed_tracks(11)
         stops = [files[0], files[5], files[10]]

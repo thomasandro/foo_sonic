@@ -7,7 +7,7 @@ import numpy as np
 
 from foo_sonic.audio import DIMENSIONS, SilentTrack, TrackError
 from foo_sonic.catalog import Track, catalogue_counts, index_paths, lookup, open_catalog, save_results
-from foo_sonic.foobar_bridge import index_status, retry_failed
+from foo_sonic.foobar_bridge import index_status, main, retry_failed
 
 
 class IndexMaintenanceTests(unittest.TestCase):
@@ -20,6 +20,28 @@ class IndexMaintenanceTests(unittest.TestCase):
         path = self.root / name
         path.write_bytes(b"audio")
         return Track.read(path)
+
+    def test_foobar_index_and_retry_forward_the_selected_worker_count(self):
+        new, failed = self.track("new.wav"), self.track("failed.wav")
+        with open_catalog(self.database, write=True) as conn:
+            save_results(conn, [(failed, None, "old error")])
+        manifest = self.root / "library.txt"
+        manifest.write_text(f"{new.path}\n{failed.path}\n", encoding="utf-8")
+        log = self.root / "backend.log"
+        with patch("foo_sonic.audio.Embedder") as embedder, patch(
+            "foo_sonic.catalog.index_paths", wraps=index_paths,
+        ) as run:
+            embedder.return_value.embed.return_value = self.vector
+            for action, workers in (("--index", 1), ("--retry-failed", 2)):
+                with self.subTest(action=action):
+                    output = self.root / f"{action}.txt"
+                    args = ["foobar_bridge", action, "--workers", str(workers),
+                            str(self.database), str(manifest), str(output), str(log)]
+                    with patch("sys.argv", args):
+                        main()
+                    self.assertEqual(run.call_args.kwargs["workers"], workers)
+        with open_catalog(self.database) as conn:
+            self.assertEqual(catalogue_counts(conn), (2, 0, 0))
 
     def test_status_matches_unique_library_paths_and_lists_available_errors(self):
         indexed = self.track("déjà.wav")

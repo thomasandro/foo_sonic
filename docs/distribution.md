@@ -1,4 +1,4 @@
-# Foo Sonic 1.0.0-rc.2 for Windows x64
+# Foo Sonic 1.0.0-rc.3 for Windows x64
 
 ## Install and update
 
@@ -23,13 +23,17 @@ FFmpeg, FFprobe and the audio model. Indexing and playlists work offline.
    a sonic transition in the background and queues the intermediate tracks before
    returning to the next original title. Your original playlist keeps its tracks
    and order.
-3. In **Playback → Foo Sonic → Track counts…**,
-   choose a number from 0 to 20. The default is 3. Choose 0 for a direct transition.
+3. In **Playback → Foo Sonic → Track counts…**, set a fixed count or select
+   **Use Auto mode** and set the maximum. Both settings default to 3 and accept
+   0 to 20 tracks. Auto uses the journey planner to choose a useful number of
+   tracks and can keep a direct transition. Use 0 to always play directly.
    Use the same **DJ Stretch** menu command again to turn it off.
 
 DJ Stretch gives priority to manually queued tracks. Normal playback continues
-if a transition arrives too late or the index cannot supply the requested
-number of intermediate tracks. This version supports sequential playback.
+if a transition arrives too late or a fixed count cannot be filled. This
+version supports sequential playback. In both modes, DJ Stretch remembers
+played intermediate tracks until playback stops or DJ Stretch is turned off.
+It skips those tracks and versions it can identify from artist and title tags.
 
 ## Find music and create journeys
 
@@ -50,6 +54,10 @@ number of intermediate tracks. This version supports sequential playback.
   Select one version of a song as a journey stop.
 
 ## Maintain the index
+
+Use **Library → Foo Sonic → Parallel analyses** to choose 1, 2, or 4
+tracks at a time. The default is 4. Foo Sonic remembers the setting and uses
+it for the next library update, selection update, or retry of failed files.
 
 - **Library → Foo Sonic → Index new or changed tracks** scans the foobar2000
   media library and reuses completed work. Rerun it after adding or replacing files.
@@ -92,7 +100,7 @@ number of intermediate tracks. This version supports sequential playback.
   `engine/ffmpeg/bin/` are the unmodified LGPL shared members of
   `ffmpeg-n8.1.3-41-ga8029b6528-win64-lgpl-shared-8.1.zip` from the
   [FFmpeg-Builds release](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-11-26-12-56).
-  License texts are in `licenses/`. The companion `foo_sonic-1.0.0-rc.2-ffmpeg-source.zip`
+  License texts are in `licenses/`. The companion `foo_sonic-1.0.0-rc.3-ffmpeg-source.zip`
   provides [the upstream FFmpeg revision](https://github.com/FFmpeg/FFmpeg/tree/a8029b6528fecbcb5d99b331cfc76e6467b9bc77)
   and the [build recipes and patches](https://github.com/FFmpeg-Builds/FFmpeg-Builds/tree/d05871a37b5fc80e00714c708edec35c7b9ebfb0).
   The recipes record the sources and build settings of the additional libraries

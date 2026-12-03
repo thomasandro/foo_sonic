@@ -9,7 +9,11 @@ import sys
 import traceback
 
 
-def index_library(database: Path, manifest: Path, output: Path, *, create=False, fallback=None) -> None:
+DEFAULT_INDEX_WORKERS = 4
+
+
+def index_library(database: Path, manifest: Path, output: Path, *,
+                  create=False, fallback=None, workers=DEFAULT_INDEX_WORKERS) -> None:
     from .audio import Embedder
     from .catalog import AUDIO_EXTENSIONS, index_paths, open_catalog
 
@@ -28,7 +32,7 @@ def index_library(database: Path, manifest: Path, output: Path, *, create=False,
 
     embedder = Embedder(Path("data/musicnn_embedding.onnx"), fallback=fallback)
     with manifest.open(encoding="utf-8-sig") as stream, open_catalog(database, write=True, create=create) as connection:
-        totals = index_paths(connection, audio_paths(stream), embedder, workers=4, retry_errors=False)
+        totals = index_paths(connection, audio_paths(stream), embedder, workers=workers, retry_errors=False)
     fields = ("examined", "indexed", "unchanged", "failed", "known_errors", "deferred")
     with output.open("x", encoding="ascii") as summary:
         print(*(totals[field] for field in fields), skipped, totals["silent"], file=summary)
@@ -95,7 +99,7 @@ def index_status(database: Path, manifest: Path, output: Path) -> None:
             print(int(available), safe_path, safe_reason, sep="\t", file=summary)
 
 
-def retry_failed(database: Path, output: Path, *, fallback=None) -> None:
+def retry_failed(database: Path, output: Path, *, fallback=None, workers=DEFAULT_INDEX_WORKERS) -> None:
     from .audio import Embedder
     from .catalog import index_paths, open_catalog
 
@@ -107,7 +111,8 @@ def retry_failed(database: Path, output: Path, *, fallback=None) -> None:
         if total:
             paths = (Path(path) for path, in conn.execute("SELECT path FROM retry_queue"))
             stats = index_paths(
-                conn, paths, Embedder(Path("data/musicnn_embedding.onnx"), fallback=fallback), workers=4, retry_errors=True,
+                conn, paths, Embedder(Path("data/musicnn_embedding.onnx"), fallback=fallback),
+                workers=workers, retry_errors=True,
                 only_errors=True, on_progress=lambda examined, indexed: print(
                     "Retry progress", total, examined, indexed, flush=True
                 ),
@@ -123,10 +128,16 @@ def journey_plan(database: Path, manifest: Path, model: Path, *,
                  minimum=None, maximum=None, duration_file=None, auto_max=None) -> list[Path]:
     from .journey import plan_journey
 
-    tracks, counts = [], []
+    tracks, counts, played = [], [], []
     with manifest.open(encoding="utf-8-sig") as stream:
         for row in stream:
             count, _, path = row.rstrip("\n").partition("\t")
+            if count == "played":
+                parts = path.split("\t")
+                if len(parts) != 3 or not Path(parts[0]).is_absolute():
+                    raise ValueError("Foo Sonic received an invalid previously played track.")
+                played.append((Path(parts[0]), parts[1], parts[2]))
+                continue
             if not count.isascii() or not count.isdecimal() or not Path(path).is_absolute():
                 raise ValueError("Foo Sonic received an invalid journey plan.")
             tracks.append(Path(path))
@@ -136,7 +147,7 @@ def journey_plan(database: Path, manifest: Path, model: Path, *,
     return plan_journey(
         database, tracks, counts[:-1], model,
         on_segment=lambda done: print("Journey segment", done, flush=True),
-        bounds=(minimum, maximum), duration_file=duration_file, auto_max=auto_max,
+        bounds=(minimum, maximum), duration_file=duration_file, auto_max=auto_max, played=played,
     )
 
 
@@ -153,6 +164,7 @@ def main() -> None:
     action.add_argument("--discover", action="store_true")
     parser.add_argument("--create-index", action="store_true")
     parser.add_argument("--native-decoder", type=Path)
+    parser.add_argument("--workers", type=int, choices=(1, 2, DEFAULT_INDEX_WORKERS))
     parser.add_argument("--limit", type=int)
     parser.add_argument("--min-duration", type=int)
     parser.add_argument("--max-duration", type=int)
@@ -165,6 +177,9 @@ def main() -> None:
     args = parser.parse_args()
     if args.auto_max is not None and not args.journey_plan:
         parser.error("--auto-max requires --journey-plan")
+    if args.workers is not None and not (args.index or args.retry_failed):
+        parser.error("--workers requires --index or --retry-failed")
+    workers = args.workers if args.workers is not None else DEFAULT_INDEX_WORKERS
     with args.log.open("w", encoding="utf-8") as log, redirect_stdout(log), redirect_stderr(log):
         try:
             fallback = None
@@ -173,11 +188,12 @@ def main() -> None:
 
                 fallback = NativeDecoder(args.native_decoder)
             if args.index:
-                index_library(args.database, args.input, args.output, create=args.create_index, fallback=fallback)
+                index_library(args.database, args.input, args.output, create=args.create_index,
+                              fallback=fallback, workers=workers)
             elif args.index_status:
                 index_status(args.database, args.input, args.output)
             elif args.retry_failed:
-                retry_failed(args.database, args.output, fallback=fallback)
+                retry_failed(args.database, args.output, fallback=fallback, workers=workers)
             elif args.preview_cleanup or args.apply_cleanup:
                 from .cleanup import apply_cleanup, preview_cleanup
 

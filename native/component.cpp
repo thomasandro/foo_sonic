@@ -18,7 +18,7 @@
 #include <string_view>
 #include <utility>
 
-DECLARE_COMPONENT_VERSION("Foo Sonic", "1.0.0-rc.2", "Find similar tracks, build sonic journeys, and connect playback with DJ Stretch.");
+DECLARE_COMPONENT_VERSION("Foo Sonic", "1.0.0-rc.3", "Find similar tracks, build sonic journeys, and connect playback with DJ Stretch.");
 VALIDATE_COMPONENT_FILENAME("foo_sonic.dll");
 
 namespace {
@@ -26,6 +26,8 @@ namespace {
 constexpr GUID dj_stretch_group_id = {0x49da922d, 0x65e8, 0x48ff, {0xb2, 0x0e, 0xf8, 0x15, 0x4c, 0xad, 0x1d, 0x7d}};
 constexpr GUID dj_stretch_action_id = {0x5e9c4f30, 0xb013, 0x4da8, {0xbf, 0xd2, 0xa4, 0x98, 0x76, 0x12, 0xf0, 0xe1}};
 constexpr GUID dj_stretch_count_id = {0x03988b79, 0x062f, 0x4d61, {0x9c, 0x99, 0x71, 0x58, 0x6a, 0x25, 0x70, 0xb2}};
+constexpr GUID dj_stretch_auto_id = {0x09b1dc56, 0x9dc1, 0x4742, {0x94, 0x3a, 0x49, 0x41, 0xff, 0x94, 0x96, 0x8c}};
+constexpr GUID dj_stretch_auto_max_id = {0x344dabb7, 0x64f9, 0x4638, {0x9c, 0xe7, 0xd9, 0x11, 0x75, 0x88, 0x62, 0xd7}};
 constexpr GUID track_counts_action_id = {0x220eef10, 0xe539, 0x438e, {0xbc, 0xa4, 0xdb, 0x35, 0xac, 0xaf, 0x14, 0x59}};
 constexpr GUID neighbor_count_id = {0x16088fdb, 0x0740, 0x4402, {0xa6, 0x20, 0x2b, 0x4e, 0xc8, 0x78, 0x91, 0x70}};
 constexpr GUID index_status_action_id = {0x06986fc2, 0x5b28, 0x48a7, {0x93, 0xf5, 0xca, 0x69, 0xbc, 0x73, 0x1e, 0xa3}};
@@ -38,6 +40,8 @@ constexpr GUID discovery_action_id = {0xeba771d6, 0x0629, 0x47db, {0x92, 0x24, 0
 constexpr GUID selection_index_action_id = {0x215cf690, 0x89be, 0x47f0, {0xa3, 0xb7, 0xdc, 0x18, 0x68, 0x4a, 0x72, 0x96}};
 constexpr GUID library_group_id = {0x8ad4baba, 0xe896, 0x4604, {0x88, 0x82, 0xdd, 0xf2, 0x32, 0x4c, 0x53, 0x07}};
 constexpr GUID index_action_id = {0xe891e829, 0x2e9d, 0x4e37, {0xb9, 0x31, 0x89, 0x17, 0xc8, 0xc6, 0xf9, 0xe9}};
+constexpr GUID index_workers_group_id = {0xffd58708, 0x357e, 0x44e6, {0xa4, 0x89, 0x1b, 0xde, 0x3e, 0xb7, 0x25, 0x91}};
+constexpr GUID index_workers_setting_id = {0x9ec4cd85, 0x8bbb, 0x47cb, {0x97, 0xf1, 0x9a, 0x4e, 0x1b, 0x28, 0xc6, 0x51}};
 constexpr GUID preferences_id = {0xe3bdc3a8, 0xbc79, 0x4a8e, {0xac, 0xda, 0x73, 0xfb, 0x34, 0x58, 0xf3, 0x11}};
 constexpr GUID backend_id = {0x12dde044, 0x7da2, 0x4f1b, {0x82, 0x3f, 0xa9, 0x6c, 0xbc, 0x90, 0xb0, 0x24}};
 constexpr GUID database_id = {0xfeb91140, 0xe964, 0x4ffa, {0x9f, 0x17, 0x2d, 0x0c, 0x33, 0x82, 0x46, 0x31}};
@@ -46,6 +50,7 @@ contextmenu_group_popup_factory group(group_id, contextmenu_groups::root, "Foo S
 contextmenu_group_popup_factory neighbor_menu(neighbor_menu_id, group_id, "Similar track count", 10);
 mainmenu_group_popup_factory library_group(library_group_id, mainmenu_groups::library,
                                           mainmenu_commands::sort_priority_dontcare, "Foo Sonic");
+mainmenu_group_popup_factory index_workers_group(index_workers_group_id, library_group_id, 10, "Parallel analyses");
 mainmenu_group_popup_factory playback_group(dj_stretch_group_id, mainmenu_groups::playback,
                                            mainmenu_commands::sort_priority_dontcare, "Foo Sonic");
 advconfig_branch_factory settings("Foo Sonic", preferences_id, advconfig_entry::guid_branch_tools, 0);
@@ -55,6 +60,19 @@ advconfig_integer_factory dj_stretch_count("DJ Stretch tracks per transition", "
     dj_stretch_count_id, preferences_id, 2, sonic::default_stretch_tracks, 0, sonic::max_intermediate_tracks);
 advconfig_integer_factory neighbor_count("Similar tracks per search", "foo_sonic.neighbor_count",
     neighbor_count_id, preferences_id, 3, sonic::default_neighbor_count, 1, sonic::max_neighbor_count);
+advconfig_checkbox_factory dj_stretch_auto("DJ Stretch Auto mode", "foo_sonic.dj_stretch_auto",
+    dj_stretch_auto_id, preferences_id, 4, false);
+advconfig_integer_factory dj_stretch_auto_max("DJ Stretch maximum tracks in Auto mode", "foo_sonic.dj_stretch_auto_max",
+    dj_stretch_auto_max_id, preferences_id, 5, sonic::default_stretch_tracks, 0, sonic::max_intermediate_tracks);
+cfg_var_modern::cfg_int index_workers(index_workers_setting_id, sonic::default_index_workers);
+
+constexpr std::array index_worker_choices{1u, 2u, sonic::default_index_workers};
+
+unsigned configured_index_workers() {
+    const auto count = index_workers.get();
+    const auto choice = std::find(index_worker_choices.begin(), index_worker_choices.end(), count);
+    return choice == index_worker_choices.end() ? sonic::default_index_workers : *choice;
+}
 
 bool task_active = false; // Accessed on the foobar2000 main thread.
 
@@ -66,6 +84,8 @@ struct TrackCountsDialog {
     const bool include_stretch;
     unsigned neighbors = static_cast<unsigned>(neighbor_count.get());
     unsigned stretch = static_cast<unsigned>(dj_stretch_count.get());
+    unsigned stretch_max = static_cast<unsigned>(dj_stretch_auto_max.get());
+    bool stretch_auto = dj_stretch_auto.get();
     modal_dialog_scope modal;
     fb2k::CCoreDarkModeHooks theme;
     std::exception_ptr error;
@@ -81,6 +101,12 @@ void fill_track_counts(HWND window, int control, unsigned first, unsigned last, 
     SendDlgItemMessageW(window, control, CB_SETCURSEL, current - first, 0);
 }
 
+void update_stretch_controls(HWND window) {
+    const bool automatic = IsDlgButtonChecked(window, IDC_STRETCH_AUTO) == BST_CHECKED;
+    EnableWindow(GetDlgItem(window, IDC_STRETCH_COUNT), !automatic);
+    EnableWindow(GetDlgItem(window, IDC_STRETCH_AUTO_MAX), automatic);
+}
+
 INT_PTR CALLBACK track_counts_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     if (message == WM_INITDIALOG) {
         auto* state = reinterpret_cast<TrackCountsDialog*>(lparam);
@@ -91,6 +117,9 @@ INT_PTR CALLBACK track_counts_proc(HWND window, UINT message, WPARAM wparam, LPA
             fill_track_counts(window, IDC_NEIGHBOR_COUNT, 1, sonic::max_neighbor_count, state->neighbors);
             if (state->include_stretch) {
                 fill_track_counts(window, IDC_STRETCH_COUNT, 0, sonic::max_intermediate_tracks, state->stretch);
+                fill_track_counts(window, IDC_STRETCH_AUTO_MAX, 0, sonic::max_intermediate_tracks, state->stretch_max);
+                CheckDlgButton(window, IDC_STRETCH_AUTO, state->stretch_auto ? BST_CHECKED : BST_UNCHECKED);
+                update_stretch_controls(window);
             }
         } catch (...) {
             state->error = std::current_exception();
@@ -102,14 +131,23 @@ INT_PTR CALLBACK track_counts_proc(HWND window, UINT message, WPARAM wparam, LPA
         EndDialog(window, IDCANCEL);
         return TRUE;
     }
-    if (message != WM_COMMAND || LOWORD(wparam) != IDOK) return FALSE;
+    if (message != WM_COMMAND) return FALSE;
+    if (LOWORD(wparam) == IDC_STRETCH_AUTO && HIWORD(wparam) == BN_CLICKED) {
+        update_stretch_controls(window);
+        return TRUE;
+    }
+    if (LOWORD(wparam) != IDOK) return FALSE;
     auto* state = reinterpret_cast<TrackCountsDialog*>(GetWindowLongPtrW(window, DWLP_USER));
     const auto neighbors = SendDlgItemMessageW(window, IDC_NEIGHBOR_COUNT, CB_GETCURSEL, 0, 0);
     const auto stretch = state->include_stretch
         ? SendDlgItemMessageW(window, IDC_STRETCH_COUNT, CB_GETCURSEL, 0, 0) : 0;
-    if (neighbors != CB_ERR && stretch != CB_ERR) {
+    const auto stretch_max = state->include_stretch
+        ? SendDlgItemMessageW(window, IDC_STRETCH_AUTO_MAX, CB_GETCURSEL, 0, 0) : 0;
+    if (neighbors != CB_ERR && stretch != CB_ERR && stretch_max != CB_ERR) {
         state->neighbors = static_cast<unsigned>(neighbors) + 1;
         state->stretch = static_cast<unsigned>(stretch);
+        state->stretch_max = static_cast<unsigned>(stretch_max);
+        state->stretch_auto = IsDlgButtonChecked(window, IDC_STRETCH_AUTO) == BST_CHECKED;
         EndDialog(window, IDOK);
     }
     return TRUE;
@@ -125,7 +163,11 @@ void edit_track_counts(bool include_stretch = true) {
     if (result == -1) throw std::runtime_error("Could not open the track counts dialog.");
     if (result == IDOK) {
         neighbor_count.set(state.neighbors);
-        if (include_stretch) dj_stretch_count.set(state.stretch);
+        if (include_stretch) {
+            dj_stretch_count.set(state.stretch);
+            dj_stretch_auto_max.set(state.stretch_max);
+            dj_stretch_auto.set(state.stretch_auto);
+        }
     }
 }
 
@@ -529,7 +571,7 @@ public:
 
     void run(threaded_process_status& status, abort_callback& abort) override {
         try {
-            result_ = sonic::index_library(config_.root, config_.index, [&](std::ostream& manifest) {
+            result_ = sonic::index_library(config_.root, config_.index, workers_, [&](std::ostream& manifest) {
                 status.set_item(selection_ ? "Collecting selected files" : "Collecting files from the media library");
                 const auto submitted = write_index_paths(manifest, items_, status, abort);
                 skipped_ = items_.get_count() - submitted;
@@ -567,6 +609,7 @@ public:
 
 private:
     Configuration config_;
+    const unsigned workers_ = configured_index_workers();
     metadb_handle_list items_;
     bool selection_ = false;
     sonic::IndexSummary result_;
@@ -590,7 +633,7 @@ public:
             const auto guard = [&] { abort.check(); };
             if (retry_) {
                 status.set_item("Finding previously failed files");
-                summary_ = sonic::retry_index_errors(config_.root, config_.index,
+                summary_ = sonic::retry_index_errors(config_.root, config_.index, workers_,
                     [&](std::size_t examined, std::size_t total, std::size_t recovered) {
                         if (total) status.set_progress(examined, total);
                         const auto label = "Checked " + std::to_string(examined) + " of " +
@@ -629,6 +672,7 @@ public:
 
 private:
     const Configuration config_;
+    const unsigned workers_ = configured_index_workers();
     bool retry_;
     metadb_handle_list items_;
     sonic::IndexStatus report_;
@@ -776,6 +820,38 @@ public:
 
 mainmenu_commands_factory_t<IndexCommand> index_command;
 
+class IndexWorkersCommand : public mainmenu_commands {
+public:
+    GUID get_parent() override { return index_workers_group_id; }
+    t_uint32 get_command_count() override { return static_cast<t_uint32>(index_worker_choices.size()); }
+    GUID get_command(t_uint32 index) override {
+        static constexpr GUID commands[] = {
+            {0x4e57fbac, 0x2fe0, 0x4a65, {0x92, 0x07, 0x1a, 0x46, 0x0c, 0x96, 0xde, 0x18}},
+            {0x4e7ef5e2, 0x28e5, 0x47d8, {0xaa, 0x98, 0xff, 0x37, 0x44, 0x37, 0x49, 0x22}},
+            {0xbb781289, 0x26bf, 0x46b4, {0x95, 0xb5, 0x5c, 0x48, 0x25, 0x03, 0x07, 0x04}},
+        };
+        return commands[index];
+    }
+    void get_name(t_uint32 index, pfc::string_base& out) override {
+        out = std::to_string(index_worker_choices[index]).c_str();
+    }
+    bool get_description(t_uint32, pfc::string_base& out) override {
+        out = "Set how many tracks Foo Sonic can analyze at once when indexing or retrying failed files.";
+        return true;
+    }
+    bool get_display(t_uint32 index, pfc::string_base& out, t_uint32& flags) override {
+        get_name(index, out);
+        flags = index_worker_choices[index] == configured_index_workers() ? flag_radiochecked : 0;
+        if (task_active) flags |= flag_disabled;
+        return true;
+    }
+    void execute(t_uint32 index, ctx_t) override {
+        if (!task_active) index_workers.set(index_worker_choices[index]);
+    }
+};
+
+mainmenu_commands_factory_t<IndexWorkersCommand> index_workers_command;
+
 class StretchCommand : public mainmenu_commands {
     enum Command { stretch, track_counts };
 
@@ -788,7 +864,7 @@ public:
     }
     bool get_description(t_uint32 index, pfc::string_base& out) override {
         out = index == stretch ? "Toggle sonic transitions between tracks during normal playback."
-            : "Choose the number of tracks for similarity searches and DJ Stretch.";
+            : "Choose the track count for similarity searches and the mode and limits for DJ Stretch.";
         return true;
     }
     bool get_display(t_uint32 index, pfc::string_base& out, t_uint32& flags) override {
@@ -808,7 +884,11 @@ public:
                 request.root = std::move(config.root);
                 request.database = std::move(config.index);
             }
-            sonic::toggle_dj_stretch(request, [] { return static_cast<unsigned>(dj_stretch_count.get()); });
+            sonic::toggle_dj_stretch(request, [] {
+                const bool automatic = dj_stretch_auto.get();
+                const auto count = automatic ? dj_stretch_auto_max.get() : dj_stretch_count.get();
+                return sonic::StretchOptions{static_cast<unsigned>(count), automatic};
+            });
         } catch (const std::exception& error) {
             show_error(error.what());
         }

@@ -355,7 +355,7 @@ def find_journey(database: Path, source: Path, destination: Path, model: Path) -
 
 def plan_journey(database: Path, tracks: list[Path], gaps: list[int], model: Path, *,
                  require_full=True, on_segment=None, bounds=NO_DURATION_LIMIT, duration_file=None,
-                 auto_max=None) -> list[Path]:
+                 auto_max=None, played=()) -> list[Path]:
     if not gaps or len(tracks) != len(gaps) + 1:
         raise ValueError("A sonic journey needs at least two tracks and one count per pair.")
     if any(not 0 <= gap <= MAX_INTERMEDIATE_TRACKS for gap in gaps):
@@ -384,12 +384,17 @@ def plan_journey(database: Path, tracks: list[Path], gaps: list[int], model: Pat
     if not any(gaps):
         return initial
 
+    excluded_keys = {seed.key for seed in seeds}
+    for path, artist, title in played:
+        excluded_keys.add(path_key(path))
+        if song := song_key({"artist": artist, "title": title}, path):
+            reserved_songs.add(song)
     return fill_journey(database, seeds, gaps, model, require_full, on_segment, bounds, duration_file,
-                        auto_max is not None, inspect, reserved_songs)
+                        auto_max is not None, inspect, reserved_songs, excluded_keys)
 
 
 def fill_journey(database, seeds, gaps, model, require_full, on_segment, bounds, duration_file, automatic,
-                 inspect, reserved_songs):
+                 inspect, reserved_songs, excluded_keys):
     @cache
     def embedder():
         return Embedder(model)
@@ -407,8 +412,8 @@ def fill_journey(database, seeds, gaps, model, require_full, on_segment, bounds,
         restrict_duration = bounds != NO_DURATION_LIMIT
         durations_loaded = False
         excluded = set()
-        for seed in seeds:
-            row = conn.execute("SELECT id FROM tracks WHERE path_key = ?", (seed.key,)).fetchone()
+        for key in excluded_keys:
+            row = conn.execute("SELECT id FROM tracks WHERE path_key = ?", (key,)).fetchone()
             if row:
                 excluded.add(row[0])
         for segment, (source, destination, count) in enumerate(zip(seeds, seeds[1:], gaps)):

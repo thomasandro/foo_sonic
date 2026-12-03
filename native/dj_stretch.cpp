@@ -45,9 +45,9 @@ class StretchJob : public threaded_process_callback {
 public:
     using Complete = std::function<void(const metadb_handle_list&, bool)>;
 
-    StretchJob(SearchRequest request, std::vector<JourneyStop> stops,
+    StretchJob(SearchRequest request, std::vector<JourneyStop> stops, JourneyOptions settings,
                std::shared_ptr<std::atomic_bool> cancelled, Complete done)
-        : request_(std::move(request)), stops_(std::move(stops)),
+        : request_(std::move(request)), stops_(std::move(stops)), settings_(std::move(settings)),
           cancelled_(std::move(cancelled)), done_(std::move(done)) {}
 
     void run(threaded_process_status&, abort_callback& abort) override {
@@ -56,16 +56,18 @@ public:
             if (cancelled_->load()) throw exception_aborted();
         };
         try {
-            const auto route = find_journey(request_.root, request_.database, stops_, {},
+            const auto route = find_journey(request_.root, request_.database, stops_, settings_,
                 [](std::ostream&) {}, [](std::size_t, std::size_t) {}, guard);
+            metadb_handle_list tracks;
             for (auto track = route.begin() + 1; track != route.end() - 1; ++track) {
                 guard();
                 std::error_code error;
                 if (!std::filesystem::is_regular_file(utf8_path(*track), error)) return;
                 pfc::string8 normalized;
                 filesystem::g_get_canonical_path(track->c_str(), normalized);
-                tracks_.add_item(metadb::get()->handle_create(normalized.c_str(), 0));
+                tracks.add_item(metadb::get()->handle_create(normalized.c_str(), 0));
             }
+            tracks_ = std::move(tracks);
         } catch (const exception_aborted&) {
             throw;
         } catch (const std::exception& error) {
@@ -80,6 +82,7 @@ public:
 private:
     SearchRequest request_;
     std::vector<JourneyStop> stops_;
+    JourneyOptions settings_;
     std::shared_ptr<std::atomic_bool> cancelled_;
     Complete done_;
     metadb_handle_list tracks_;
@@ -89,16 +92,17 @@ class Stretch {
 public:
     bool enabled() const { return enabled_; }
 
-    void toggle(const SearchRequest& request, unsigned (*count)()) {
+    void toggle(const SearchRequest& request, StretchOptions (*options)()) {
         ++revision_;
         if (enabled_) {
             enabled_ = false;
             cancel();
             withdraw();
+            played_.clear();
             return;
         }
         request_ = request;
-        count_ = count;
+        options_ = options;
         enabled_ = true;
         requested_ = true;
         plan();
@@ -110,6 +114,9 @@ public:
         fb2k::inMainThread([this, track, revision] {
             safely([&] {
                 if (!enabled_ || revision != revision_) return;
+                if (track == expected_ && queued_pair_ && track != queued_pair_->destination) {
+                    remember_intermediate(track);
+                }
                 if (!owned_.empty() && track != expected_) withdraw();
                 expected_.release();
                 requested_ = true;
@@ -121,6 +128,7 @@ public:
     void stopped(bool shutting_down) {
         ++revision_;
         cancel();
+        played_.clear();
         if (shutting_down) enabled_ = false;
         if (owned_.empty()) return;
         fb2k::inMainThread([this, revision = revision_] {
@@ -186,6 +194,26 @@ public:
     }
 
 private:
+    void remember_intermediate(const metadb_handle_ptr& track) {
+        pfc::string8 path;
+        if (!filesystem::g_get_native_path(track->get_path(), path)) return;
+        PlayedIntermediate item{utf8_path(path.c_str()), {}, {}};
+        metadb_info_container::ptr info;
+        if (track->get_info_ref(info)) {
+            const auto tag = [&](const char* name) {
+                const auto value = info->info().meta_get(name, 0);
+                std::string text = value ? value : "";
+                std::replace_if(text.begin(), text.end(), [](char c) {
+                    return c == '\t' || c == '\r' || c == '\n';
+                }, ' ');
+                return text;
+            };
+            item.artist = tag("ARTIST");
+            item.title = tag("TITLE");
+        }
+        played_.push_back(std::move(item));
+    }
+
     void cancel() {
         requested_ = false;
         if (cancelled_) cancelled_->store(true);
@@ -208,21 +236,27 @@ private:
         if (!enabled_ || !requested_ || cancelled_) return;
         requested_ = false;
         const auto manager = playlist_manager::get();
-        const auto count = count_();
-        if (!count || manager->queue_is_active()) return;
+        const auto options = options_();
+        if (!options.count || manager->queue_is_active()) return;
         const auto pair = next_transition();
         if (!pair) return;
         pfc::string8 from, to;
         if (!filesystem::g_get_native_path(pair->source->get_path(), from) ||
             !filesystem::g_get_native_path(pair->destination->get_path(), to)) return;
-        std::vector<JourneyStop> stops{{utf8_path(from.c_str()), count}, {utf8_path(to.c_str()), 0}};
+        std::vector<JourneyStop> stops{{utf8_path(from.c_str()), options.count}, {utf8_path(to.c_str()), 0}};
+        JourneyOptions settings;
+        if (options.automatic) settings.auto_max = options.count;
+        settings.played = played_;
         cancelled_ = std::make_shared<std::atomic_bool>(false);
         try {
-            auto job = fb2k::service_new<StretchJob>(request_, std::move(stops), cancelled_,
-                [this, pair = *pair, count](const metadb_handle_list& tracks, bool aborted) noexcept {
+            auto job = fb2k::service_new<StretchJob>(request_, std::move(stops), std::move(settings), cancelled_,
+                [this, pair = *pair, options](const metadb_handle_list& tracks, bool aborted) noexcept {
                     cancelled_.reset();
                     safely([&] {
-                        if (enabled_ && !aborted && tracks.get_count() == count && count_() == count) {
+                        const auto added = tracks.get_count();
+                        const bool valid_count = options.automatic ? added > 0 && added <= options.count
+                                                                  : added == options.count;
+                        if (enabled_ && !aborted && valid_count && options_() == options) {
                             enqueue(pair, tracks);
                         }
                         plan();
@@ -248,9 +282,10 @@ private:
     }
 
     SearchRequest request_;
-    unsigned (*count_)() = nullptr;
+    StretchOptions (*options_)() = nullptr;
     std::shared_ptr<std::atomic_bool> cancelled_;
     std::vector<t_playback_queue_item> owned_;
+    std::vector<PlayedIntermediate> played_;
     std::optional<Transition> queued_pair_;
     metadb_handle_ptr expected_;
     std::uint64_t revision_ = 0;
@@ -301,8 +336,8 @@ service_factory_single_t<StretchQueue> queue_events;
 
 bool dj_stretch_enabled() { return stretch.enabled(); }
 
-void toggle_dj_stretch(const SearchRequest& request, unsigned (*track_count)()) {
-    stretch.toggle(request, track_count);
+void toggle_dj_stretch(const SearchRequest& request, StretchOptions (*options)()) {
+    stretch.toggle(request, options);
 }
 
 }

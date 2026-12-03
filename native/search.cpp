@@ -283,6 +283,15 @@ std::vector<std::string> find_journey(const fs::path& root, const fs::path& data
         manifest << stop.tracks_after << '\t' << reinterpret_cast<const char*>(path.c_str()) << '\n';
         if (i + 1 < stops.size()) expected += settings.auto_max.value_or(stop.tracks_after);
     }
+    for (const auto& track : settings.played) {
+        guard();
+        const auto path = track.path.u8string();
+        if (!track.path.is_absolute() || path.find_first_of(u8"\t\n\r") != std::u8string::npos) {
+            throw std::runtime_error("Invalid path for a previously played intermediate track.");
+        }
+        manifest << "played\t" << reinterpret_cast<const char*>(path.c_str())
+                 << '\t' << track.artist << '\t' << track.title << '\n';
+    }
     manifest.close();
     if (!manifest) throw std::runtime_error("Could not save the sonic journey plan.");
 
@@ -352,7 +361,7 @@ std::vector<std::string> find_journey(const fs::path& root, const fs::path& data
     return result;
 }
 
-IndexSummary index_library(const fs::path& root, const fs::path& database,
+IndexSummary index_library(const fs::path& root, const fs::path& database, unsigned workers,
                            const WriteLibraryPaths& write_paths, const IndexProgress& progress,
                            const std::function<void()>& guard, bool create_index, const NativeDecode& decode) {
     const auto python = backend_python(root, database, create_index);
@@ -364,6 +373,10 @@ IndexSummary index_library(const fs::path& root, const fs::path& database,
     progress(0, submitted, 0);
     std::vector<std::wstring> options{L"--index"};
     if (create_index && !fs::exists(database)) options.emplace_back(L"--create-index");
+    if (workers != default_index_workers) {
+        options.emplace_back(L"--workers");
+        options.push_back(std::to_wstring(workers));
+    }
     run_backend(python, root, database, files.manifest, files, "Indexing", [&] {
         guard();
         log.poll([&](const std::string& line) {
@@ -422,13 +435,18 @@ IndexStatus read_index_status(const fs::path& root, const fs::path& database,
     return result;
 }
 
-RetrySummary retry_index_errors(const fs::path& root, const fs::path& database,
+RetrySummary retry_index_errors(const fs::path& root, const fs::path& database, unsigned workers,
                                 const IndexProgress& progress, const std::function<void()>& guard,
                                 const NativeDecode& decode) {
     const auto python = backend_python(root, database);
     BackendFiles files(L"retry-errors.txt");
     BackendLog log(files.log);
     constexpr std::string_view prefix = "Retry progress ";
+    std::vector<std::wstring> options{L"--retry-failed"};
+    if (workers != default_index_workers) {
+        options.emplace_back(L"--workers");
+        options.push_back(std::to_wstring(workers));
+    }
     run_backend(python, root, database, files.manifest, files, "Retry failed files", [&] {
         guard();
         log.poll([&](const std::string& line) {
@@ -439,7 +457,7 @@ RetrySummary retry_index_errors(const fs::path& root, const fs::path& database,
                 progress(examined, total, recovered);
             }
         });
-    }, {L"--retry-failed"}, decode);
+    }, options, decode);
 
     RetrySummary result;
     std::ifstream summary(files.output);

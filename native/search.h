@@ -12,6 +12,7 @@ namespace sonic {
 
 inline constexpr unsigned default_neighbor_count = 20;
 inline constexpr unsigned max_neighbor_count = 100;
+inline constexpr unsigned default_index_workers = 4;
 
 struct SearchRequest {
     std::filesystem::path root;
@@ -36,9 +37,16 @@ struct DurationRange {
     bool active() const { return minimum.has_value() || maximum.has_value(); }
 };
 
+struct PlayedIntermediate {
+    std::filesystem::path path;
+    std::string artist;
+    std::string title;
+};
+
 struct JourneyOptions {
     DurationRange durations;
     std::optional<unsigned> auto_max;
+    std::vector<PlayedIntermediate> played;
 };
 
 struct IndexSummary {
@@ -105,13 +113,13 @@ std::vector<std::string> find_journey(const std::filesystem::path& root,
                                     const std::function<void(std::ostream&)>& write_durations,
                                     const std::function<void(std::size_t, std::size_t)>& progress,
                                     const std::function<void()>& guard);
-IndexSummary index_library(const std::filesystem::path& root, const std::filesystem::path& database,
+IndexSummary index_library(const std::filesystem::path& root, const std::filesystem::path& database, unsigned workers,
                            const WriteLibraryPaths& write_paths, const IndexProgress& progress,
                            const std::function<void()>& guard, bool create_index = false,
                            const NativeDecode& decode = {});
 IndexStatus read_index_status(const std::filesystem::path& root, const std::filesystem::path& database,
                              const WriteLibraryPaths& write_paths, const std::function<void()>& guard);
-RetrySummary retry_index_errors(const std::filesystem::path& root, const std::filesystem::path& database,
+RetrySummary retry_index_errors(const std::filesystem::path& root, const std::filesystem::path& database, unsigned workers,
                                 const IndexProgress& progress, const std::function<void()>& guard,
                                 const NativeDecode& decode = {});
 CleanupPreview preview_index_cleanup(const std::filesystem::path& root, const std::filesystem::path& database,
