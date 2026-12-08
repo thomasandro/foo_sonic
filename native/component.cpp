@@ -18,7 +18,7 @@
 #include <string_view>
 #include <utility>
 
-DECLARE_COMPONENT_VERSION("Foo Sonic", "1.0.0-rc.3", "Find similar tracks, build sonic journeys, and connect playback with DJ Stretch.");
+DECLARE_COMPONENT_VERSION("Foo Sonic", "1.0.0-rc.4", "Find similar tracks, build sonic journeys, and connect playback with DJ Stretch.");
 VALIDATE_COMPONENT_FILENAME("foo_sonic.dll");
 
 namespace {
@@ -37,6 +37,8 @@ constexpr GUID neighbor_choice_id = {0xb82ea900, 0xf183, 0x4f87, {0x8f, 0xa2, 0x
 constexpr GUID action_id = {0xf35507a4, 0x9baf, 0x4157, {0xb8, 0x24, 0x3a, 0xe1, 0xaa, 0xaa, 0xf2, 0xdc}};
 constexpr GUID journey_action_id = {0x88f44d1a, 0xbdf8, 0x4d96, {0x86, 0x52, 0xbe, 0xc3, 0xb9, 0x0b, 0x54, 0xd8}};
 constexpr GUID discovery_action_id = {0xeba771d6, 0x0629, 0x47db, {0x92, 0x24, 0x35, 0x3f, 0xed, 0x48, 0x80, 0x64}};
+constexpr GUID similarity_filter_action_id = {0x1b90ac01, 0xc6a7, 0x47b5, {0x98, 0x81, 0x9d, 0x44, 0xd7, 0xc7, 0x98, 0xc0}};
+constexpr GUID similarity_filter_id = {0xf3ad539a, 0x4148, 0x41f2, {0xa9, 0x55, 0x7b, 0x37, 0x7c, 0xed, 0x9b, 0xae}};
 constexpr GUID selection_index_action_id = {0x215cf690, 0x89be, 0x47f0, {0xa3, 0xb7, 0xdc, 0x18, 0x68, 0x4a, 0x72, 0x96}};
 constexpr GUID library_group_id = {0x8ad4baba, 0xe896, 0x4604, {0x88, 0x82, 0xdd, 0xf2, 0x32, 0x4c, 0x53, 0x07}};
 constexpr GUID index_action_id = {0xe891e829, 0x2e9d, 0x4e37, {0xb9, 0x31, 0x89, 0x17, 0xc8, 0xc6, 0xf9, 0xe9}};
@@ -65,6 +67,7 @@ advconfig_checkbox_factory dj_stretch_auto("DJ Stretch Auto mode", "foo_sonic.dj
 advconfig_integer_factory dj_stretch_auto_max("DJ Stretch maximum tracks in Auto mode", "foo_sonic.dj_stretch_auto_max",
     dj_stretch_auto_max_id, preferences_id, 5, sonic::default_stretch_tracks, 0, sonic::max_intermediate_tracks);
 cfg_var_modern::cfg_int index_workers(index_workers_setting_id, sonic::default_index_workers);
+cfg_var_modern::cfg_string similarity_filter(similarity_filter_id, "");
 
 constexpr std::array index_worker_choices{1u, 2u, sonic::default_index_workers};
 
@@ -78,6 +81,61 @@ bool task_active = false; // Accessed on the foobar2000 main thread.
 
 void show_error(const char* message) {
     popup_message::g_show(message, "Foo Sonic", popup_message::icon_error);
+}
+
+search_filter_v2::ptr compile_similarity_filter(const char* query) {
+    return search_filter_manager_v2::get()->create_ex(query, nullptr, search_filter_manager_v2::KFlagSuppressNotify);
+}
+
+struct SimilarityFilterDialog {
+    modal_dialog_scope modal;
+    fb2k::CCoreDarkModeHooks theme;
+    std::exception_ptr error;
+};
+
+INT_PTR CALLBACK similarity_filter_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message == WM_INITDIALOG) {
+        auto* state = reinterpret_cast<SimilarityFilterDialog*>(lparam);
+        try {
+            state->modal.initialize(window);
+            state->theme.AddDialogWithControls(window);
+            uSetDlgItemText(window, IDC_SIMILARITY_QUERY, similarity_filter.get().c_str());
+        } catch (...) {
+            state->error = std::current_exception();
+            EndDialog(window, IDCANCEL);
+        }
+        return TRUE;
+    }
+    if (message == WM_CLOSE || (message == WM_COMMAND && LOWORD(wparam) == IDCANCEL)) {
+        EndDialog(window, IDCANCEL);
+        return TRUE;
+    }
+    if (message != WM_COMMAND || LOWORD(wparam) != IDOK) return FALSE;
+
+    try {
+        const auto input = uGetDlgItemText(window, IDC_SIMILARITY_QUERY);
+        const std::string_view text(input.c_str());
+        const auto start = text.find_first_not_of(" \t");
+        const auto query = start == std::string_view::npos ? std::string()
+            : std::string(text.substr(start, text.find_last_not_of(" \t") - start + 1));
+        if (!query.empty()) compile_similarity_filter(query.c_str());
+        similarity_filter.set(query.c_str());
+        EndDialog(window, IDOK);
+    } catch (const std::exception& error) {
+        const auto detail = pfc::stringcvt::string_wide_from_utf8(error.what());
+        MessageBoxW(window, detail.get_ptr(), L"Invalid foobar2000 query", MB_OK | MB_ICONERROR);
+        SetFocus(GetDlgItem(window, IDC_SIMILARITY_QUERY));
+    }
+    return TRUE;
+}
+
+void edit_similarity_filter() {
+    if (!ModalDialogPrologue()) return;
+    SimilarityFilterDialog state;
+    const auto result = DialogBoxParamW(core_api::get_my_instance(), MAKEINTRESOURCEW(IDD_SIMILARITY_FILTER),
+        core_api::get_main_window(), similarity_filter_proc, reinterpret_cast<LPARAM>(&state));
+    if (state.error) std::rethrow_exception(state.error);
+    if (result == -1) throw std::runtime_error("Could not open the similarity filter dialog.");
 }
 
 struct TrackCountsDialog {
@@ -290,12 +348,19 @@ std::vector<sonic::JourneyStop> journey_stops(const std::vector<sonic::JourneyEn
     return stops;
 }
 
+std::size_t write_index_paths(std::ostream& manifest, metadb_handle_list_cref items,
+                              threaded_process_status& status, abort_callback& abort);
+
 class PlaylistSearch : public threaded_process_callback {
 public:
     PlaylistSearch(sonic::SearchRequest request, std::string display_name, std::vector<sonic::JourneyStop> stops,
-                   sonic::JourneyOptions settings, bool preview = false)
+                   sonic::JourneyOptions settings, bool preview = false, const char* query = "")
         : request_(std::move(request)), display_name_(std::move(display_name)),
           stops_(std::move(stops)), settings_(settings), preview_(preview) {
+        if (*query) {
+            filter_ = compile_similarity_filter(query);
+            library_search_ = search_index_manager::get()->get_library_index();
+        }
         if (settings_.durations.active() && std::ranges::any_of(stops_, [&](const auto& stop) {
                 return settings_.auto_max.value_or(stop.tracks_after) > 0;
             })) {
@@ -307,7 +372,21 @@ public:
         status.set_item(display_name_.c_str());
         try {
             const auto check_abort = [&] { abort.check(); };
-            const auto results = stops_.empty() ? sonic::find_neighbors(request_, check_abort)
+            if (stops_.empty()) log_search("Starting search.");
+            sonic::WriteLibraryPaths candidates;
+            if (filter_.is_valid()) {
+                candidates = [&](std::ostream& output) {
+                    status.set_item("Applying the foobar2000 Media Library query");
+                    const auto matches = library_search_->search(filter_, nullptr, 0, abort);
+                    const auto count = write_index_paths(output, matches->as_list_of<metadb_handle>(), status, abort);
+                    const auto message = "The Media Library query matched " + std::to_string(count) + " local tracks.";
+                    log_search(message.c_str());
+                    status.set_item(display_name_.c_str());
+                    return count;
+                };
+            }
+            const auto results = stops_.empty() ? sonic::find_neighbors(request_, check_abort,
+                    [&](const std::string& message) { log_search(message.c_str()); }, candidates)
                 : sonic::find_journey(request_.root, request_.database, stops_, settings_,
                     [&](std::ostream& output) { write_durations(output, status, abort); },
                     [&](size_t completed, size_t total) {
@@ -341,19 +420,32 @@ public:
     void on_done(ctx_t, bool aborted) override {
         if (preview_) return;
         task_active = false;
-        if (aborted) return;
+        if (aborted) {
+            if (stops_.empty()) log_search("Search canceled.");
+            return;
+        }
         if (!error_.empty()) {
+            if (stops_.empty()) log_search(("Search failed. " + error_).c_str());
             show_error(error_.c_str());
             return;
         }
         if (handles_.get_count() == 0) {
-            show_error("No accessible neighbors were found in the index.");
+            const auto* message = filter_.is_valid()
+                ? "No accessible tracks in the Foo Sonic index matched the Media Library query."
+                : "No accessible neighbors were found in the index.";
+            if (stops_.empty()) log_search(message);
+            show_error(message);
             return;
         }
 
         try {
             create_result_playlist(display_name_, handles_);
+            if (stops_.empty()) {
+                const auto message = "Added " + std::to_string(handles_.get_count()) + " tracks to the result playlist.";
+                log_search(message.c_str());
+            }
         } catch (const std::exception& error) {
+            if (stops_.empty()) log_search((std::string("Could not create the playlist. ") + error.what()).c_str());
             show_error(error.what());
         }
     }
@@ -365,6 +457,10 @@ public:
     }
 
 private:
+    void log_search(const char* message) const {
+        console::print(request_.discovery ? "Foo Sonic Discovery: " : "Foo Sonic Similarity: ", message);
+    }
+
     void write_durations(std::ostream& output, threaded_process_status& status, abort_callback& abort) {
         status.set_item("Reading track durations from the media library");
         const auto total = library_items_.get_count();
@@ -391,6 +487,8 @@ private:
     std::vector<sonic::JourneyStop> stops_;
     sonic::JourneyOptions settings_;
     bool preview_;
+    search_filter_v2::ptr filter_;
+    search_index::ptr library_search_;
     metadb_handle_list library_items_;
     metadb_handle_list handles_;
     std::string error_;
@@ -399,16 +497,17 @@ private:
 void start_selection_index(metadb_handle_list_cref tracks);
 
 class SonicCommand : public contextmenu_item_simple {
-    enum Command { similar, journey, discovery, index_selection };
+    enum Command { similar, journey, discovery, index_selection, edit_filter };
 
 public:
     GUID get_parent() override { return group_id; }
-    unsigned get_num_items() override { return 4; }
+    unsigned get_num_items() override { return 5; }
     GUID get_item_guid(unsigned index) override {
         switch (index) {
             case journey: return journey_action_id;
             case discovery: return discovery_action_id;
             case index_selection: return selection_index_action_id;
+            case edit_filter: return similarity_filter_action_id;
             default: return action_id;
         }
     }
@@ -417,6 +516,7 @@ public:
             case journey: out = "Create sonic journey"; break;
             case discovery: out = "Discover similar tracks"; break;
             case index_selection: out = "Index current selection"; break;
+            case edit_filter: out = "Similarity filter…"; break;
             default: out = "Find 20 similar tracks"; break;
         }
     }
@@ -425,6 +525,7 @@ public:
             case journey: out = "Arrange the selected tracks and connect them using the Foo Sonic index."; break;
             case discovery: out = "Find similar tracks with more variety across artists and albums."; break;
             case index_selection: out = "Add selected files to the Foo Sonic index and reuse unchanged entries."; break;
+            case edit_filter: out = "Limit both Foo Sonic similarity searches with a foobar2000 Media Library query."; break;
             default: out = "Find similar tracks in the Foo Sonic index and open them in a new playlist."; break;
         }
         return true;
@@ -435,6 +536,7 @@ public:
         if (index == similar) out << "Find " << neighbor_count.get() << " similar tracks";
         else if (index == discovery) out << "Discover similar tracks (up to " << neighbor_count.get() << ")";
         else get_item_name(index, out);
+        if (index == edit_filter && !similarity_filter.get().is_empty()) flags |= FLAG_CHECKED;
         if (task_active) flags |= FLAG_DISABLED_GRAYED;
         return true;
     }
@@ -444,6 +546,10 @@ public:
         try {
             if (index == index_selection) {
                 start_selection_index(tracks);
+                return;
+            }
+            if (index == edit_filter) {
+                edit_similarity_filter();
                 return;
             }
             titleformat_object::ptr title;
@@ -504,8 +610,9 @@ public:
                 request.limit = static_cast<unsigned>(neighbor_count.get());
                 name = is_discovery ? "Discovery - " + display : std::move(display);
             }
+            const auto query = is_journey ? pfc::string8() : similarity_filter.get();
             auto callback = fb2k::service_new<PlaylistSearch>(
-                std::move(request), std::move(name), std::move(stops), settings);
+                std::move(request), std::move(name), std::move(stops), settings, false, query.c_str());
             const auto task_title = is_journey ? "Foo Sonic - Creating a sonic journey"
                 : is_discovery ? "Foo Sonic - Discovering similar tracks" : "Foo Sonic - Finding similar tracks";
             start_task(callback, is_journey ? threaded_process::flag_show_progress : 0, task_title);
@@ -622,16 +729,18 @@ void start_selection_index(metadb_handle_list_cref tracks) {
     start_task(callback, threaded_process::flag_show_progress, "Foo Sonic - Indexing selected tracks");
 }
 
+enum class IndexOperation { status, retry, unindexed };
+
 class IndexMaintenance : public threaded_process_callback {
 public:
-    IndexMaintenance(const Configuration& config, bool retry) : config_(config), retry_(retry) {
-        if (!retry_) library_manager::get()->get_all_items(items_);
+    IndexMaintenance(const Configuration& config, IndexOperation operation) : config_(config), operation_(operation) {
+        if (operation_ != IndexOperation::retry) library_manager::get()->get_all_items(items_);
     }
 
     void run(threaded_process_status& status, abort_callback& abort) override {
         try {
             const auto guard = [&] { abort.check(); };
-            if (retry_) {
+            if (operation_ == IndexOperation::retry) {
                 status.set_item("Finding previously failed files");
                 summary_ = sonic::retry_index_errors(config_.root, config_.index, workers_,
                     [&](std::size_t examined, std::size_t total, std::size_t recovered) {
@@ -641,6 +750,14 @@ public:
                         status.set_item(label.c_str());
                     }, guard, [&](const auto& directory) { sonic::serve_native_decode(directory, abort); });
             } else {
+                std::function<void(const std::string&)> add_unindexed;
+                if (operation_ == IndexOperation::unindexed) {
+                    add_unindexed = [&](const std::string& filename) {
+                        pfc::string8 canonical;
+                        filesystem::g_get_canonical_path(filename.c_str(), canonical);
+                        unindexed_.add_item(metadb::get()->handle_create(canonical.c_str(), 0));
+                    };
+                }
                 std::size_t skipped = 0;
                 report_ = sonic::read_index_status(config_.root, config_.index, [&](std::ostream& manifest) {
                     status.set_item("Collecting files from the media library");
@@ -649,7 +766,7 @@ public:
                     status.set_progress(0, 1);
                     status.set_item("Comparing the media library with the index");
                     return submitted;
-                }, guard);
+                }, guard, add_unindexed);
                 report_.unsupported += skipped;
                 status.set_progress(1, 1);
             }
@@ -670,11 +787,14 @@ public:
         return summary_;
     }
 
+    metadb_handle_list_cref unindexed_tracks() const { return unindexed_; }
+
 private:
     const Configuration config_;
     const unsigned workers_ = configured_index_workers();
-    bool retry_;
+    IndexOperation operation_;
     metadb_handle_list items_;
+    metadb_handle_list unindexed_;
     sonic::IndexStatus report_;
     sonic::RetrySummary summary_;
     std::string error_;
@@ -761,15 +881,21 @@ void open_index_status(const Configuration& config) {
     constexpr auto flags = threaded_process::flag_show_abort | threaded_process::flag_show_progress |
         threaded_process::flag_show_item;
     sonic::show_index_status(config.index,
-        [&](HWND window) -> std::optional<sonic::IndexStatus> {
-            auto callback = fb2k::service_new<IndexMaintenance>(config, false);
-            if (!threaded_process::g_run_modal(callback, flags, window, "Foo Sonic - Reading index status")) {
+        [&](HWND window, bool create_playlist) -> std::optional<sonic::IndexStatus> {
+            auto callback = fb2k::service_new<IndexMaintenance>(config, create_playlist ?
+                IndexOperation::unindexed : IndexOperation::status);
+            const auto title = create_playlist ? "Foo Sonic - Finding unindexed tracks" : "Foo Sonic - Reading index status";
+            if (!threaded_process::g_run_modal(callback, flags, window, title)) {
                 return std::nullopt;
             }
-            return callback->take_report();
+            auto report = callback->take_report();
+            if (create_playlist && report.pending) {
+                create_result_playlist("Unindexed tracks", callback->unindexed_tracks());
+            }
+            return report;
         },
         [&](HWND window) -> std::optional<sonic::RetrySummary> {
-            auto callback = fb2k::service_new<IndexMaintenance>(config, true);
+            auto callback = fb2k::service_new<IndexMaintenance>(config, IndexOperation::retry);
             if (!threaded_process::g_run_modal(callback, flags, window, "Foo Sonic - Retrying failed files")) {
                 return std::nullopt;
             }
@@ -790,7 +916,7 @@ public:
     }
     bool get_description(t_uint32 index, pfc::string_base& out) override {
         out = index == 0 ? "Update the existing Foo Sonic index using the foobar2000 media library."
-            : "View index coverage, retry failed files or clean up old paths.";
+            : "View index coverage, create a playlist of unindexed tracks, retry failed files or clean up old paths.";
         return true;
     }
     bool get_display(t_uint32 index, pfc::string_base& out, t_uint32& flags) override {

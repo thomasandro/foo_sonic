@@ -222,9 +222,11 @@ class JourneyTests(unittest.TestCase):
 
     def test_auto_keeps_a_close_pair_direct(self):
         first, second, *_ = self.indexed_tracks(8)
+        progress = []
         with patch("foo_sonic.journey.candidate_layers") as shortlist:
-            result = plan_journey(self.database, [first, second], [9], Path(), auto_max=20)
+            result = plan_journey(self.database, [first, second], [9], Path(), auto_max=20, report=progress.append)
         self.assertEqual(result, [first, second])
+        self.assertEqual(progress, [])
         shortlist.assert_not_called()
 
     def test_auto_honors_each_gap_cap_and_duration_range(self):

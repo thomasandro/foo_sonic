@@ -64,10 +64,23 @@ class IndexMaintenanceTests(unittest.TestCase):
             f"0\t{unavailable.path}\tbad metadata invalid",
             f"1\t{failed.path}\tfailed to decode",
         ])
+        exported = self.root / "status-with-unindexed.txt"
+        args = ["foobar_bridge", "--index-status", "--include-unindexed", str(self.database), str(manifest),
+                str(exported), str(self.root / "status.log")]
+        with patch("sys.argv", args):
+            main()
+        self.assertEqual(exported.read_text(encoding="utf-8").splitlines(),
+                         output.read_text(encoding="utf-8").splitlines() + [str(pending.path)])
+
         missing_db = self.root / "missing.sqlite3"
         empty = self.root / "empty.txt"
         index_status(missing_db, manifest, empty)
         self.assertEqual(empty.read_text(encoding="utf-8").splitlines(), ["0 0 0 0 0 4 1 0 0 0"])
+        all_new = self.root / "status-without-index.txt"
+        index_status(missing_db, manifest, all_new, include_unindexed=True)
+        header, *paths = all_new.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(header, "0 0 0 0 0 4 1 0 0 0")
+        self.assertCountEqual(paths, [str(track.path) for track in (indexed, failed, silent, pending)])
         self.assertFalse(missing_db.exists())
 
     def test_retry_targets_errors_preserves_successes_and_leaves_missing_paths_for_later(self):

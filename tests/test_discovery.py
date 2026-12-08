@@ -55,3 +55,19 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(actual, [match for match, _ in candidates[:20]])
         self.assertEqual(fewer, [match for match, _ in candidates[:3]])
         self.assertEqual(more, [match for match, _ in candidates[:30]])
+
+    def test_filtered_discovery_refills_from_the_same_artist_without_duplicate_recordings(self):
+        records = {
+            "seed": Recording(title="seed"),
+            "first": Recording("artist", "track 1", "album", duration=180),
+            "copy": Recording("artist", "track 1", "other album", duration=181),
+            "second": Recording("artist", "track 2", "album"),
+            "third": Recording("artist", "track 3", "album"),
+            "diverse": Recording("another artist", "track 4", "new album"),
+        }
+        vector = np.array([1.0, 0.0])
+        ranked = ((Neighbor(name, 1.0), vector) for name in records if name != "seed")
+        with (patch("foo_sonic.discovery.decoder_binary", return_value="ffprobe"),
+              patch("foo_sonic.discovery.read_recording", side_effect=lambda path, _: records[path.name])):
+            matches = select_discovery(Path("seed"), vector, ranked, limit=4, fill=True)
+        self.assertEqual([match.path for match in matches], ["first", "diverse", "second", "third"])

@@ -72,9 +72,9 @@ class BackendLog {
 public:
     explicit BackendLog(const fs::path& path) : path_(path) {}
 
-    void poll(const std::function<void(const std::string&)>& update) {
+    void poll(const std::function<void(const std::string&)>& update, bool force = false) {
         const auto now = GetTickCount64();
-        if (now < next_read_) return;
+        if (!force && now < next_read_) return;
         next_read_ = now + 750;
         std::ifstream log(path_, std::ios::binary);
         log.seekg(offset_);
@@ -90,6 +90,11 @@ private:
     std::streamoff offset_ = 0;
     ULONGLONG next_read_ = 0;
 };
+
+void report_search_progress(const std::string& line, const SearchProgress& report) {
+    constexpr std::string_view prefix = "Search progress ";
+    if (report && line.starts_with(prefix)) report(line.substr(prefix.size()));
+}
 
 std::wstring quote_argument(const std::wstring& value) {
     std::wstring quoted = L"\"";
@@ -232,7 +237,9 @@ fs::path utf8_path(const std::string& path) {
 }
 
 std::vector<std::string> find_neighbors(const SearchRequest& request,
-                                        const std::function<void()>& guard) {
+                                        const std::function<void()>& guard,
+                                        const SearchProgress& report,
+                                        const WriteLibraryPaths& write_candidates) {
     if (request.limit < 1 || request.limit > max_neighbor_count) {
         throw std::runtime_error("The number of similar tracks must be between 1 and 100.");
     }
@@ -243,12 +250,24 @@ std::vector<std::string> find_neighbors(const SearchRequest& request,
     BackendFiles files(L"neighbors.m3u8");
     std::vector<std::wstring> options;
     if (request.discovery) options.emplace_back(L"--discover");
+    if (report) options.emplace_back(L"--report-search");
+    if (write_candidates) {
+        if (!write_manifest(files.manifest, write_candidates)) return {};
+        options.emplace_back(L"--candidate-paths");
+        options.push_back(files.manifest.native());
+    }
     if (request.limit != default_neighbor_count) {
         options.emplace_back(L"--limit");
         options.push_back(std::to_wstring(request.limit));
     }
+    BackendLog log(files.log);
+    const auto update = [&](const std::string& line) { report_search_progress(line, report); };
     run_backend(python, request.root, request.database, request.seed, files,
-                request.discovery ? "Discovery" : "Search", guard, options);
+                request.discovery ? "Discovery" : "Search", [&] {
+                    guard();
+                    if (report) log.poll(update);
+                }, options);
+    if (report) log.poll(update, true);
     return read_playlist(files.output, request.limit);
 }
 
@@ -257,7 +276,8 @@ std::vector<std::string> find_journey(const fs::path& root, const fs::path& data
                                     const JourneyOptions& settings,
                                     const std::function<void(std::ostream&)>& write_durations,
                                     const std::function<void(std::size_t, std::size_t)>& progress,
-                                    const std::function<void()>& guard) {
+                                    const std::function<void()>& guard,
+                                    const SearchProgress& report) {
     const auto python = backend_python(root, database);
     if (stops.size() < 2 || stops.back().tracks_after != 0 ||
         stops.size() > (std::numeric_limits<std::size_t>::max)() / (max_intermediate_tracks + 1)) {
@@ -296,6 +316,7 @@ std::vector<std::string> find_journey(const fs::path& root, const fs::path& data
     if (!manifest) throw std::runtime_error("Could not save the sonic journey plan.");
 
     std::vector<std::wstring> options{L"--journey-plan"};
+    if (report) options.emplace_back(L"--report-search");
     if (settings.auto_max) {
         options.emplace_back(L"--auto-max");
         options.push_back(std::to_wstring(*settings.auto_max));
@@ -323,16 +344,19 @@ std::vector<std::string> find_journey(const fs::path& root, const fs::path& data
 
     const auto total = stops.size() - 1;
     BackendLog log(files.log);
+    const auto update = [&](const std::string& line) {
+        report_search_progress(line, report);
+        if (!line.starts_with("Journey segment ")) return;
+        std::istringstream record(line.substr(16));
+        std::size_t completed;
+        if (record >> completed && completed < total) progress(completed, total);
+    };
     progress(0, total);
     run_backend(python, root, database, files.manifest, files, "Sonic journey", [&] {
         guard();
-        log.poll([&](const std::string& line) {
-            if (!line.starts_with("Journey segment ")) return;
-            std::istringstream record(line.substr(16));
-            std::size_t completed;
-            if (record >> completed && completed < total) progress(completed, total);
-        });
+        log.poll(update);
     }, options);
+    log.poll(update, true);
 
     auto result = read_playlist(files.output, expected);
     if (result.size() < stops.size() || (!settings.auto_max && result.size() != expected)) {
@@ -403,11 +427,14 @@ IndexSummary index_library(const fs::path& root, const fs::path& database, unsig
 }
 
 IndexStatus read_index_status(const fs::path& root, const fs::path& database,
-                             const WriteLibraryPaths& write_paths, const std::function<void()>& guard) {
+                             const WriteLibraryPaths& write_paths, const std::function<void()>& guard,
+                             const std::function<void(const std::string&)>& add_unindexed) {
     const auto python = backend_python(root, database, true);
     BackendFiles files(L"index-status.txt");
     const auto submitted = write_manifest(files.manifest, write_paths);
-    run_backend(python, root, database, files.manifest, files, "Index status", guard, {L"--index-status"});
+    std::vector<std::wstring> options{L"--index-status"};
+    if (add_unindexed) options.emplace_back(L"--include-unindexed");
+    run_backend(python, root, database, files.manifest, files, "Index status", guard, options);
 
     std::ifstream summary(files.output, std::ios::binary);
     IndexStatus result;
@@ -431,6 +458,20 @@ IndexStatus read_index_status(const fs::path& root, const fs::path& database,
             throw std::runtime_error("The backend returned an invalid index error.");
         }
         result.errors.push_back({line.substr(2, tab - 2), line.substr(tab + 1), line[0] == '1'});
+    }
+    if (add_unindexed) {
+        for (std::size_t i = 0; i < result.pending; ++i) {
+            guard();
+            std::string line;
+            if (!std::getline(summary, line) || line.find('\0') != std::string::npos ||
+                !utf8_path(line).is_absolute()) {
+                throw std::runtime_error("The backend returned an invalid unindexed track path.");
+            }
+            add_unindexed(line);
+        }
+        if (summary.peek() != std::char_traits<char>::eof()) {
+            throw std::runtime_error("The backend returned unexpected unindexed tracks.");
+        }
     }
     return result;
 }

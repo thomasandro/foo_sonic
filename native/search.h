@@ -102,23 +102,28 @@ struct CleanupResult {
 using WriteLibraryPaths = std::function<std::size_t(std::ostream&)>;
 using IndexProgress = std::function<void(std::size_t, std::size_t, std::size_t)>;
 using NativeDecode = std::function<void(const std::filesystem::path&)>;
+using SearchProgress = std::function<void(const std::string&)>;
 
 std::filesystem::path utf8_path(const std::string& path);
 std::vector<std::string> find_neighbors(const SearchRequest& request,
-                                        const std::function<void()>& guard);
+                                        const std::function<void()>& guard,
+                                        const SearchProgress& report = {},
+                                        const WriteLibraryPaths& write_candidates = {});
 std::vector<std::string> find_journey(const std::filesystem::path& root,
                                     const std::filesystem::path& database,
                                     const std::vector<JourneyStop>& stops,
                                     const JourneyOptions& settings,
                                     const std::function<void(std::ostream&)>& write_durations,
                                     const std::function<void(std::size_t, std::size_t)>& progress,
-                                    const std::function<void()>& guard);
+                                    const std::function<void()>& guard,
+                                    const SearchProgress& report = {});
 IndexSummary index_library(const std::filesystem::path& root, const std::filesystem::path& database, unsigned workers,
                            const WriteLibraryPaths& write_paths, const IndexProgress& progress,
                            const std::function<void()>& guard, bool create_index = false,
                            const NativeDecode& decode = {});
 IndexStatus read_index_status(const std::filesystem::path& root, const std::filesystem::path& database,
-                             const WriteLibraryPaths& write_paths, const std::function<void()>& guard);
+                             const WriteLibraryPaths& write_paths, const std::function<void()>& guard,
+                             const std::function<void(const std::string&)>& add_unindexed = {});
 RetrySummary retry_index_errors(const std::filesystem::path& root, const std::filesystem::path& database, unsigned workers,
                                 const IndexProgress& progress, const std::function<void()>& guard,
                                 const NativeDecode& decode = {});

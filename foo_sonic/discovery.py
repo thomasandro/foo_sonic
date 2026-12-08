@@ -1,6 +1,7 @@
 """Select varied neighbors from a bounded shortlist, using local audio tags."""
 
 from collections import Counter
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from itertools import batched
@@ -100,12 +101,13 @@ def same_recording(left: Recording, left_vector: np.ndarray, right: Recording, r
 
 
 def select_discovery(source: Path, source_vector: np.ndarray,
-                     candidates: list[tuple[Neighbor, np.ndarray]], *, limit: int = TRACK_LIMIT) -> list[Neighbor]:
+                     candidates: Iterable[tuple[Neighbor, np.ndarray]], *, limit: int = TRACK_LIMIT,
+                     fill: bool = False) -> list[Neighbor]:
     ffprobe = decoder_binary("ffprobe")
     if not ffprobe:
         raise ValueError("Discovery requires FFprobe to read artist and album tags.")
     artists, albums = Counter(), Counter()
-    result, seen = [], []
+    result, reserve, seen = [], [], []
     seed = read_recording(source, ffprobe)
     if seed is not None:
         seen.append((seed, source_vector))
@@ -114,14 +116,19 @@ def select_discovery(source: Path, source_vector: np.ndarray,
         for batch in batched(candidates, TAG_BATCH_SIZE):
             records = workers.map(lambda item: read_recording(Path(item[0].path), ffprobe), batch)
             for (match, vector), record in zip(batch, records):
-                if record is None or (record.artist and artists[record.artist] >= ARTIST_LIMIT):
+                if record is None:
                     continue
                 album = record.album_key
-                if album is not None and albums[album] >= ALBUM_LIMIT:
+                capped = ((record.artist and artists[record.artist] >= ARTIST_LIMIT) or
+                          (album is not None and albums[album] >= ALBUM_LIMIT))
+                if capped and (not fill or len(result) + len(reserve) >= limit):
                     continue
                 if any(same_recording(record, vector, other, other_vector) for other, other_vector in seen):
                     continue
                 seen.append((record, vector))
+                if capped:
+                    reserve.append(match)
+                    continue
                 result.append(match)
                 if record.artist:
                     artists[record.artist] += 1
@@ -129,4 +136,4 @@ def select_discovery(source: Path, source_vector: np.ndarray,
                     albums[album] += 1
                 if len(result) >= limit:
                     return result
-    return result
+    return result + reserve[:limit - len(result)]

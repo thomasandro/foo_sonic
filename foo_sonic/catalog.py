@@ -3,7 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from itertools import batched
 import os
 from pathlib import Path
@@ -296,21 +296,69 @@ def index_paths(
     return {**stats, "seconds": round(monotonic() - started, 3)}
 
 
-def neighbors(conn: sqlite3.Connection, query: np.ndarray, omit_key: str, limit: int) -> list[Neighbor]:
-    best = []
-    cursor = conn.execute("""
-        SELECT id, embedding FROM tracks
-        WHERE embedding IS NOT NULL AND path_key <> ?
-    """, (omit_key,))
+def embedding_batches(conn, selection, parameters=(), *, report=None):
+    if report is not None:
+        total, = conn.execute("SELECT count(*) " + selection, parameters).fetchone()
+        if total:
+            report(f"Index scan 0% (0/{total} candidates examined).")
+        else:
+            report("No indexed candidates to examine.")
+    examined, next_percent = 0, 25
+    cursor = conn.execute("SELECT t.id, t.embedding " + selection, parameters)
     while rows := cursor.fetchmany(SEARCH_BATCH_SIZE):
+        yield rows
+        if report is not None and total:
+            examined += len(rows)
+            percent = 100 * examined // total
+            if percent >= next_percent:
+                report(f"Index scan {percent}% ({examined}/{total} candidates examined).")
+                next_percent = (percent // 25 + 1) * 25
+
+
+def load_similarity_paths(conn: sqlite3.Connection, manifest: Path) -> None:
+    conn.execute("CREATE TEMP TABLE similarity_paths (path_key TEXT PRIMARY KEY) WITHOUT ROWID")
+    with manifest.open(encoding="utf-8-sig") as stream:
+        paths = (Path(line.rstrip("\n")) for line in stream)
+        conn.executemany("INSERT OR IGNORE INTO similarity_paths VALUES (?)",
+                         ((path_key(path),) for path in paths if path.is_absolute()))
+
+
+def ranked_neighbors(conn: sqlite3.Connection, query: np.ndarray, omit_key: str, limit: int | None,
+                     *, report=None, filtered=False) -> Iterator[Neighbor]:
+    best = []
+    batches = []
+    selection = "FROM tracks t WHERE t.embedding IS NOT NULL AND t.path_key <> ?"
+    if filtered:
+        # Resolve keys through the covering index before reading embeddings in row order.
+        selection += """
+            AND t.id IN (
+                SELECT ix.id FROM similarity_paths p CROSS JOIN tracks ix ON ix.path_key = p.path_key
+            )
+        """
+    for rows in embedding_batches(conn, selection, (omit_key,), report=report):
         ids = np.fromiter((row[0] for row in rows), dtype=np.int64, count=len(rows))
         matrix = np.frombuffer(b"".join(row[1] for row in rows), dtype="<f4").reshape(-1, DIMENSIONS)
         scores = np.einsum("ij,j->i", matrix, query)
-        order = np.lexsort((ids, -scores))[:limit]
-        best.extend((-float(scores[i]), int(ids[i])) for i in order)
-        best = sorted(best)[:limit]
-    results = []
-    for negative_score, row_id in best:
+        if limit is None:
+            batches.append((ids, scores))
+        else:
+            order = np.lexsort((ids, -scores))[:limit]
+            best.extend((-float(scores[i]), int(ids[i])) for i in order)
+            best = sorted(best)[:limit]
+    if batches:
+        # Keep only scores and IDs for the full ranking. Read paths as results are consumed.
+        ids = np.concatenate([batch_ids for batch_ids, _ in batches])
+        scores = np.concatenate([batch_scores for _, batch_scores in batches])
+        order = np.lexsort((ids, -scores))
+        return neighbor_rows(conn, ((-float(scores[i]), int(ids[i])) for i in order))
+    return neighbor_rows(conn, best)
+
+
+def neighbor_rows(conn, ranking):
+    for negative_score, row_id in ranking:
         path, = conn.execute("SELECT path FROM tracks WHERE id = ?", (row_id,)).fetchone()
-        results.append(Neighbor(path, min(1.0, max(-1.0, -negative_score))))
-    return results
+        yield Neighbor(path, min(1.0, max(-1.0, -negative_score)))
+
+
+def neighbors(conn: sqlite3.Connection, query: np.ndarray, omit_key: str, limit: int, *, report=None) -> list[Neighbor]:
+    return list(ranked_neighbors(conn, query, omit_key, limit, report=report))

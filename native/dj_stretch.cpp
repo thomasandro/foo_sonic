@@ -41,9 +41,13 @@ std::vector<t_playback_queue_item> queue_items(const playlist_manager::ptr& mana
     return {items.begin(), items.end()};
 }
 
+void log_transition(const std::string& message) {
+    console::print("Foo Sonic DJ Stretch: ", message.c_str());
+}
+
 class StretchJob : public threaded_process_callback {
 public:
-    using Complete = std::function<void(const metadb_handle_list&, bool)>;
+    using Complete = std::function<void(const std::optional<metadb_handle_list>&, bool)>;
 
     StretchJob(SearchRequest request, std::vector<JourneyStop> stops, JourneyOptions settings,
                std::shared_ptr<std::atomic_bool> cancelled, Complete done)
@@ -56,13 +60,21 @@ public:
             if (cancelled_->load()) throw exception_aborted();
         };
         try {
+            guard();
+            if (settings_.auto_max) {
+                log_transition("Starting Auto transition with up to " + std::to_string(*settings_.auto_max) + " tracks.");
+            } else {
+                log_transition("Starting fixed transition with " + std::to_string(stops_.front().tracks_after) + " tracks.");
+            }
             const auto route = find_journey(request_.root, request_.database, stops_, settings_,
-                [](std::ostream&) {}, [](std::size_t, std::size_t) {}, guard);
+                [](std::ostream&) {}, [](std::size_t, std::size_t) {}, guard, log_transition);
             metadb_handle_list tracks;
             for (auto track = route.begin() + 1; track != route.end() - 1; ++track) {
                 guard();
                 std::error_code error;
-                if (!std::filesystem::is_regular_file(utf8_path(*track), error)) return;
+                if (!std::filesystem::is_regular_file(utf8_path(*track), error)) {
+                    throw std::runtime_error("An intermediate track became unavailable.");
+                }
                 pfc::string8 normalized;
                 filesystem::g_get_canonical_path(track->c_str(), normalized);
                 tracks.add_item(metadb::get()->handle_create(normalized.c_str(), 0));
@@ -71,7 +83,7 @@ public:
         } catch (const exception_aborted&) {
             throw;
         } catch (const std::exception& error) {
-            console::print("Foo Sonic DJ Stretch: ", error.what());
+            log_transition(std::string("Transition failed. ") + error.what());
         }
     }
 
@@ -85,7 +97,7 @@ private:
     JourneyOptions settings_;
     std::shared_ptr<std::atomic_bool> cancelled_;
     Complete done_;
-    metadb_handle_list tracks_;
+    std::optional<metadb_handle_list> tracks_;
 };
 
 class Stretch {
@@ -250,15 +262,11 @@ private:
         cancelled_ = std::make_shared<std::atomic_bool>(false);
         try {
             auto job = fb2k::service_new<StretchJob>(request_, std::move(stops), std::move(settings), cancelled_,
-                [this, pair = *pair, options](const metadb_handle_list& tracks, bool aborted) noexcept {
+                [this, pair = *pair, options](const std::optional<metadb_handle_list>& tracks, bool aborted) noexcept {
                     cancelled_.reset();
                     safely([&] {
-                        const auto added = tracks.get_count();
-                        const bool valid_count = options.automatic ? added > 0 && added <= options.count
-                                                                  : added == options.count;
-                        if (enabled_ && !aborted && valid_count && options_() == options) {
-                            enqueue(pair, tracks);
-                        }
+                        if (aborted) log_transition("Transition canceled.");
+                        else if (tracks) finish_transition(pair, options, *tracks);
                         plan();
                     });
                 });
@@ -270,15 +278,24 @@ private:
         }
     }
 
-    void enqueue(const Transition& pair, metadb_handle_list_cref tracks) {
+    void finish_transition(const Transition& pair, const StretchOptions& options, metadb_handle_list_cref tracks) {
         const auto manager = playlist_manager::get();
-        if (manager->queue_is_active() || next_transition() != pair) return;
+        if (!enabled_ || options_() != options || manager->queue_is_active() || next_transition() != pair) {
+            log_transition("Transition no longer current.");
+            return;
+        }
+        const auto added = tracks.get_count();
+        if (!added) {
+            log_transition("Auto chose a direct transition.");
+            return;
+        }
         const pfc::vartoggle_t<bool> edit(editing_, true);
         for (const auto& track : tracks) manager->queue_add_item(track);
         // Queue the original row to return to its playlist position after detached DJ tracks.
         manager->queue_add_item_playlist(pair.playlist, pair.position + 1);
         owned_ = queue_items(manager);
         queued_pair_ = pair;
+        log_transition("Queued " + std::to_string(added) + " intermediate tracks.");
     }
 
     SearchRequest request_;

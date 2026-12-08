@@ -11,7 +11,7 @@ import subprocess
 import numpy as np
 
 from .audio import DIMENSIONS, Embedder, decoder_binary, duration_from_probe
-from .catalog import SEARCH_BATCH_SIZE, Track, lookup, open_catalog, path_key
+from .catalog import Track, embedding_batches, lookup, open_catalog, path_key
 from .discovery import tag_key
 
 
@@ -66,7 +66,7 @@ def shortlist(ids, vectors, scores, previous, limit):
     return ids[best], np.concatenate((old_vectors, vectors))[best], scores[best]
 
 
-def candidate_layers(conn, start, finish, count, exclude, bounds):
+def candidate_layers(conn, start, finish, count, exclude, bounds, *, report=None):
     stops = np.linspace(0, 1, count + 2)[1:-1]
     direction = finish.astype(np.float64) - start
     length_squared = direction @ direction
@@ -83,16 +83,17 @@ def candidate_layers(conn, start, finish, count, exclude, bounds):
              np.empty(0, dtype=np.float32))
     layers, reserve = [empty] * count, empty
     excluded_ids = np.asarray(sorted(exclude), dtype=np.int64)
+    parameters = ()
     if bounds == NO_DURATION_LIMIT:
-        cursor = conn.execute("SELECT id, embedding FROM tracks WHERE embedding IS NOT NULL")
+        selection = "FROM tracks t WHERE t.embedding IS NOT NULL"
     else:
         minimum, maximum = bounds
-        cursor = conn.execute("""
-            SELECT t.id, t.embedding
+        selection = """
             FROM tracks t LEFT JOIN journey_durations d ON t.path_key = d.path_key
             WHERE t.embedding IS NOT NULL AND (d.seconds IS NULL OR d.seconds BETWEEN ? AND ?)
-        """, (minimum if minimum is not None else 0, maximum if maximum is not None else math.inf))
-    while rows := cursor.fetchmany(SEARCH_BATCH_SIZE):
+        """
+        parameters = (minimum if minimum is not None else 0, maximum if maximum is not None else math.inf)
+    for rows in embedding_batches(conn, selection, parameters, report=report):
         ids = np.fromiter((row[0] for row in rows), dtype=np.int64, count=len(rows))
         matrix = np.frombuffer(b"".join(row[1] for row in rows), dtype="<f4").reshape(-1, DIMENSIONS)
         keep = ~np.isin(ids, excluded_ids)
@@ -355,7 +356,7 @@ def find_journey(database: Path, source: Path, destination: Path, model: Path) -
 
 def plan_journey(database: Path, tracks: list[Path], gaps: list[int], model: Path, *,
                  require_full=True, on_segment=None, bounds=NO_DURATION_LIMIT, duration_file=None,
-                 auto_max=None, played=()) -> list[Path]:
+                 auto_max=None, played=(), report=None) -> list[Path]:
     if not gaps or len(tracks) != len(gaps) + 1:
         raise ValueError("A sonic journey needs at least two tracks and one count per pair.")
     if any(not 0 <= gap <= MAX_INTERMEDIATE_TRACKS for gap in gaps):
@@ -390,11 +391,11 @@ def plan_journey(database: Path, tracks: list[Path], gaps: list[int], model: Pat
         if song := song_key({"artist": artist, "title": title}, path):
             reserved_songs.add(song)
     return fill_journey(database, seeds, gaps, model, require_full, on_segment, bounds, duration_file,
-                        auto_max is not None, inspect, reserved_songs, excluded_keys)
+                        auto_max is not None, inspect, reserved_songs, excluded_keys, report)
 
 
 def fill_journey(database, seeds, gaps, model, require_full, on_segment, bounds, duration_file, automatic,
-                 inspect, reserved_songs, excluded_keys):
+                 inspect, reserved_songs, excluded_keys, report):
     @cache
     def embedder():
         return Embedder(model)
@@ -404,6 +405,8 @@ def fill_journey(database, seeds, gaps, model, require_full, on_segment, bounds,
         cached = lookup(conn, seed.key)
         if cached and cached[:2] == (seed.mtime_ns, seed.size) and cached[2] is not None:
             return np.frombuffer(cached[2], dtype="<f4")
+        if report is not None:
+            report("Analyzing a transition endpoint.")
         return embedder().embed(seed.path)
 
     result = [seeds[0].path]
@@ -428,8 +431,10 @@ def fill_journey(database, seeds, gaps, model, require_full, on_segment, bounds,
                 if restrict_duration and not durations_loaded:
                     cache_durations(conn, duration_file)
                     durations_loaded = True
-                layers, fallback = candidate_layers(conn, start, finish, count, excluded, bounds)
+                layers, fallback = candidate_layers(conn, start, finish, count, excluded, bounds, report=report)
                 candidate_ids = {int(item) for pool in (layers, fallback) for ids, _, _ in pool for item in ids}
+                if report is not None:
+                    report(f"Evaluating transitions across a shortlist of {len(candidate_ids)} candidates.")
                 paths, durations = {}, {}
                 query = (
                     "SELECT t.path, d.seconds FROM tracks t LEFT JOIN journey_durations d "

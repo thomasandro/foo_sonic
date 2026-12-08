@@ -1,4 +1,4 @@
-# Foo Sonic 1.0.0-rc.3 for Windows x64
+# Foo Sonic 1.0.0-rc.4 for Windows x64
 
 ## Install and update
 
@@ -55,6 +55,11 @@ It skips those tracks and versions it can identify from artist and title tags.
 
 ## Maintain the index
 
+In **Index status**, choose **Create playlist of unindexed tracks** to turn the
+pending Media Library entries into a foobar2000 playlist. Close the dialog to
+view it, then select a batch and choose **Foo Sonic → Index current selection**.
+Previously recorded errors and silent files keep their existing status.
+
 Use **Library → Foo Sonic → Parallel analyses** to choose 1, 2, or 4
 tracks at a time. The default is 4. Foo Sonic remembers the setting and uses
 it for the next library update, selection update, or retry of failed files.
@@ -100,7 +105,7 @@ it for the next library update, selection update, or retry of failed files.
   `engine/ffmpeg/bin/` are the unmodified LGPL shared members of
   `ffmpeg-n8.1.3-41-ga8029b6528-win64-lgpl-shared-8.1.zip` from the
   [FFmpeg-Builds release](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-11-26-12-56).
-  License texts are in `licenses/`. The companion `foo_sonic-1.0.0-rc.3-ffmpeg-source.zip`
+  License texts are in `licenses/`. The companion `foo_sonic-1.0.0-rc.4-ffmpeg-source.zip`
   provides [the upstream FFmpeg revision](https://github.com/FFmpeg/FFmpeg/tree/a8029b6528fecbcb5d99b331cfc76e6467b9bc77)
   and the [build recipes and patches](https://github.com/FFmpeg-Builds/FFmpeg-Builds/tree/d05871a37b5fc80e00714c708edec35c7b9ebfb0).
   The recipes record the sources and build settings of the additional libraries

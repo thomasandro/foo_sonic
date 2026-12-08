@@ -2,7 +2,9 @@
 
 import argparse
 from dataclasses import asdict
+from itertools import islice
 import json
+from os.path import isfile
 from pathlib import Path
 import sqlite3
 import sys
@@ -10,7 +12,10 @@ import sys
 import numpy as np
 
 from .audio import Embedder, TrackError, download_model
-from .catalog import Track, catalogue_counts, index, log, lookup, neighbors, open_catalog, path_key, write_playlist
+from .catalog import (
+    Track, catalogue_counts, index, load_similarity_paths, log, lookup, neighbors, open_catalog,
+    path_key, ranked_neighbors, write_playlist,
+)
 from .discovery import CANDIDATE_LIMIT, MAX_TRACK_LIMIT, TRACK_LIMIT, select_discovery
 
 
@@ -35,25 +40,47 @@ def parser() -> argparse.ArgumentParser:
     return cli
 
 
-def search_catalog(args: argparse.Namespace) -> None:
-    source = args.source.absolute()
+def find_similar(database, source, model, limit, *, discover=False, report=None, candidate_paths=None):
+    source = source.absolute()
     if not source.is_file():
         raise ValueError(f"Seed is not an accessible file: {source}")
     seed = Track.read(source)
-    with open_catalog(args.db) as conn:
+    with open_catalog(database) as conn:
         conn.execute("BEGIN")
         cached = lookup(conn, seed.key)
         if cached and cached[:2] == (seed.mtime_ns, seed.size) and cached[2] is not None:
             query = np.frombuffer(cached[2], dtype="<f4")
         else:
-            query = Embedder(args.model).embed(seed.path)
-        limit = max(CANDIDATE_LIMIT, args.limit * 10) if args.discover else args.limit
-        matches = neighbors(conn, query, seed.key, limit=limit)
-        if args.discover:
-            candidates = [(match, np.frombuffer(lookup(conn, path_key(Path(match.path)))[2], dtype="<f4"))
-                          for match in matches]
-    if args.discover:
-        matches = select_discovery(source, query, candidates, limit=args.limit)
+            if report is not None:
+                report("Analyzing the reference track.")
+            query = Embedder(model).embed(seed.path)
+        if candidate_paths is not None:
+            load_similarity_paths(conn, candidate_paths)
+            ranked = ranked_neighbors(conn, query, seed.key, None, filtered=True, report=report)
+            if not discover:
+                accessible = (match for match in ranked if isfile(match.path))
+                return list(islice(accessible, limit))
+            if report is not None:
+                report("Applying variety filters to the ranked candidates.")
+            return select_discovery(source, query, with_embeddings(conn, ranked), limit=limit, fill=True)
+        shortlist_limit = max(CANDIDATE_LIMIT, limit * 10) if discover else limit
+        matches = neighbors(conn, query, seed.key, shortlist_limit, report=report)
+        if discover:
+            candidates = list(with_embeddings(conn, matches))
+    if discover:
+        if report is not None:
+            report(f"Applying variety filters to a shortlist of {len(candidates)} candidates.")
+        matches = select_discovery(source, query, candidates, limit=limit)
+    return matches
+
+
+def with_embeddings(conn, matches):
+    for match in matches:
+        yield match, np.frombuffer(lookup(conn, path_key(Path(match.path)))[2], dtype="<f4")
+
+
+def search_catalog(args: argparse.Namespace) -> None:
+    matches = find_similar(args.db, args.source, args.model, args.limit, discover=args.discover)
     if args.m3u8:
         write_playlist(args.m3u8, (match.path for match in matches))
     if args.json:

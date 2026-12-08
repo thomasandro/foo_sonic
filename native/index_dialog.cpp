@@ -6,6 +6,7 @@
 
 #include <exception>
 #include <stdexcept>
+#include <utility>
 
 namespace sonic {
 namespace {
@@ -34,6 +35,7 @@ void set_busy(HWND window, DialogState& state, bool busy) {
     EnableWindow(GetDlgItem(window, IDC_INDEX_REFRESH), !busy);
     EnableWindow(GetDlgItem(window, IDC_INDEX_RETRY), !busy && state.status && state.status->failed > 0);
     EnableWindow(GetDlgItem(window, IDC_INDEX_CLEANUP), !busy && state.status && state.status->exists);
+    EnableWindow(GetDlgItem(window, IDC_INDEX_UNINDEXED), !busy && state.status && state.status->pending > 0);
     EnableWindow(GetDlgItem(window, IDCANCEL), !busy);
 }
 
@@ -90,7 +92,7 @@ void display_status(HWND window, const DialogState& state) {
 void refresh_status(HWND window, DialogState& state) {
     state.status.reset();
     try {
-        state.status = state.load(window);
+        state.status = state.load(window, false);
         display_status(window, state);
     } catch (const std::exception& error) {
         state.status.reset();
@@ -131,6 +133,23 @@ void clean_index(HWND window, DialogState& state) {
     }
 }
 
+void create_unindexed_playlist(HWND window, DialogState& state) {
+    try {
+        if (auto report = state.load(window, true)) {
+            const auto message = report->pending ?
+                L"Created a playlist with " + std::to_wstring(report->pending) + L" tracks. Close to view it." :
+                L"No unindexed tracks found.";
+            SetDlgItemTextW(window, IDC_INDEX_RETRY_RESULT, message.c_str());
+            state.status = std::move(report);
+            display_status(window, state);
+        } else {
+            SetDlgItemTextW(window, IDC_INDEX_RETRY_RESULT, L"Playlist creation canceled.");
+        }
+    } catch (const std::exception& error) {
+        show_error(window, error.what());
+    }
+}
+
 INT_PTR CALLBACK dialog_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     auto* state = reinterpret_cast<DialogState*>(GetWindowLongPtrW(window, DWLP_USER));
     if (message == WM_INITDIALOG) {
@@ -163,10 +182,13 @@ INT_PTR CALLBACK dialog_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     const bool refresh = message == load_status_message || (message == WM_COMMAND && command == IDC_INDEX_REFRESH);
     const bool retry = message == WM_COMMAND && command == IDC_INDEX_RETRY && state->status && state->status->failed > 0;
     const bool cleanup = message == WM_COMMAND && command == IDC_INDEX_CLEANUP && state->status && state->status->exists;
-    if (!refresh && !retry && !cleanup) return FALSE;
+    const bool unindexed = message == WM_COMMAND && command == IDC_INDEX_UNINDEXED && state->status &&
+        state->status->pending > 0;
+    if (!refresh && !retry && !cleanup && !unindexed) return FALSE;
     set_busy(window, *state, true);
     if (retry) retry_errors(window, *state);
     else if (cleanup) clean_index(window, *state);
+    else if (unindexed) create_unindexed_playlist(window, *state);
     else refresh_status(window, *state);
     set_busy(window, *state, false);
     return TRUE;

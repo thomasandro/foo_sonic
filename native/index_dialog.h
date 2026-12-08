@@ -4,7 +4,7 @@
 
 namespace sonic {
 
-using LoadIndexStatus = std::function<std::optional<IndexStatus>(HWND)>;
+using LoadIndexStatus = std::function<std::optional<IndexStatus>(HWND, bool create_playlist)>;
 using RetryIndex = std::function<std::optional<RetrySummary>(HWND)>;
 using CleanIndex = std::function<std::optional<std::wstring>(HWND)>;
 

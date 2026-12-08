@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import numpy as np
 
+from foo_sonic.__main__ import find_similar
 from foo_sonic.audio import (
     DIMENSIONS, MEL_BANDS, PATCH_FRAMES, SAMPLE_RATE, Decoder, TrackError, clip_ranges,
     SilentTrack, audible_clips, log_mel_patches, model_bytes, read_pcm,
@@ -106,10 +107,39 @@ class CatalogueTests(unittest.TestCase):
         data.append((self.audio_file("cassé.wav"), None, "invalid audio"))
         with open_catalog(self.database, write=True) as conn:
             self.assertEqual(save_results(conn, data), (26, 1, 0, 0))
+        progress = []
         with open_catalog(self.database) as conn, patch("foo_sonic.catalog.SEARCH_BATCH_SIZE", 7):
-            results = neighbors(conn, unit_vector(), seed.key, 20)
+            conn.execute("BEGIN")
+            results = neighbors(conn, unit_vector(), seed.key, 20, report=progress.append)
         self.assertEqual([result.path for result in results], expected[:20])
         self.assertTrue(all(a.score > b.score for a, b in zip(results, results[1:])))
+        self.assertEqual(progress, [
+            "Index scan 0% (0/25 candidates examined).",
+            "Index scan 28% (7/25 candidates examined).",
+            "Index scan 56% (14/25 candidates examined).",
+            "Index scan 84% (21/25 candidates examined).",
+            "Index scan 100% (25/25 candidates examined).",
+        ])
+
+    def test_similarity_filter_ranks_only_allowed_paths_and_refills_unavailable_results(self):
+        seed, excluded, missing, first, second, third, unindexed = [
+            self.audio_file(name + ".wav")
+            for name in ("seed", "outside the filter", "missing", "premier", "deuxième", "troisième", "unindexed")
+        ]
+        entries = [(track, unit_vector().tobytes(), None)
+                   for track in (seed, excluded, missing, first, second, third)]
+        with open_catalog(self.database, write=True) as conn:
+            save_results(conn, entries)
+        missing.path.unlink()
+        manifest = self.folder / "matching-library.txt"
+        manifest.write_text("\n".join(str(track.path)
+                                      for track in (third, first, missing, seed, second, second, unindexed)),
+                            encoding="utf-8")
+        with patch("foo_sonic.catalog.SEARCH_BATCH_SIZE", 2):
+            matches = find_similar(self.database, seed.path, MODEL, 2, candidate_paths=manifest)
+        self.assertEqual([Path(match.path) for match in matches], [first.path, second.path])
+        manifest.write_text("", encoding="utf-8")
+        self.assertEqual(find_similar(self.database, seed.path, MODEL, 2, candidate_paths=manifest), [])
 
     def test_incremental_retry_and_modified_file(self):
         good = self.audio_file("good.wav")
