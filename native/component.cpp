@@ -18,7 +18,7 @@
 #include <string_view>
 #include <utility>
 
-DECLARE_COMPONENT_VERSION("Foo Sonic", "1.0.0-rc.4", "Find similar tracks, build sonic journeys, and connect playback with DJ Stretch.");
+DECLARE_COMPONENT_VERSION("Foo Sonic", "1.0.0-rc.5", "Find similar tracks, build sonic journeys, and connect playback with DJ Stretch.");
 VALIDATE_COMPONENT_FILENAME("foo_sonic.dll");
 
 namespace {

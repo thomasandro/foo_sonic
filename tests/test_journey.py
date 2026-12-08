@@ -226,8 +226,24 @@ class JourneyTests(unittest.TestCase):
         with patch("foo_sonic.journey.candidate_layers") as shortlist:
             result = plan_journey(self.database, [first, second], [9], Path(), auto_max=20, report=progress.append)
         self.assertEqual(result, [first, second])
-        self.assertEqual(progress, [])
+        self.assertEqual(progress, [
+            "Endpoint cosine similarity 0.974928. Direct transition threshold 0.935000.",
+            "The endpoints are already close enough for a direct transition.",
+        ])
         shortlist.assert_not_called()
+
+    def test_auto_reports_when_no_route_improves_the_direct_transition(self):
+        first, middle, last = self.indexed_tracks(3)
+        with open_catalog(self.database, write=True) as conn, conn:
+            vector, = conn.execute("SELECT embedding FROM tracks WHERE path = ?", (str(first),)).fetchone()
+            conn.execute("UPDATE tracks SET embedding = ? WHERE path = ?", (vector, str(middle)))
+        progress = []
+        result = plan_journey(self.database, [first, last], [2], Path(), auto_max=3, report=progress.append)
+        self.assertEqual(result, [first, last])
+        self.assertEqual(progress[0], "Endpoint cosine similarity 0.000000. Direct transition threshold 0.935000.")
+        self.assertIn("Evaluating transitions across a shortlist of 1 candidates.", progress)
+        self.assertEqual(progress[-1], "No eligible route reached the required cosine similarity 0.200000 "
+                                       "on every step (20% less distance than going direct).")
 
     def test_auto_honors_each_gap_cap_and_duration_range(self):
         files = self.indexed_tracks(13)
@@ -244,9 +260,12 @@ class JourneyTests(unittest.TestCase):
             journey_plan(self.database, manifest, Path(), auto_max=1, maximum=60, duration_file=duration_file),
             [files[0], files[1], files[6], files[-1]],
         )
+        progress = []
         self.assertEqual(
-            journey_plan(self.database, manifest, Path(), auto_max=5, maximum=30, duration_file=duration_file),
+            journey_plan(self.database, manifest, Path(), auto_max=5, maximum=30, duration_file=duration_file,
+                         report=progress.append),
             stops,
         )
+        self.assertEqual(progress[-1], "The index search found no intermediate candidates.")
         with self.assertRaisesRegex(ValueError, "Auto maximum"):
             journey_plan(self.database, manifest, Path(), auto_max=21)

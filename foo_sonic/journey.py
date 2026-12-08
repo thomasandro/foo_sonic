@@ -425,7 +425,12 @@ def fill_journey(database, seeds, gaps, model, require_full, on_segment, bounds,
             if count:
                 start, finish = vector(source), vector(destination)
                 direct = float(np.clip(1 - start @ finish, 0, 2))
+                if automatic and report is not None:
+                    report(f"Endpoint cosine similarity {1 - direct:.6f}. "
+                           f"Direct transition threshold {1 - AUTO_COMFORT_DISTANCE:.6f}.")
                 if automatic and direct <= AUTO_COMFORT_DISTANCE:
+                    if report is not None:
+                        report("The endpoints are already close enough for a direct transition.")
                     result.append(destination.path)
                     continue
                 if restrict_duration and not durations_loaded:
@@ -455,6 +460,13 @@ def fill_journey(database, seeds, gaps, model, require_full, on_segment, bounds,
                            if automatic else pick(layers, fallback))
                 except ValueError as exc:
                     raise ValueError(f"Part {segment + 1} ({source.path.name} to {destination.path.name})\n{exc}") from exc
+                if automatic and not ids and report is not None:
+                    if candidate_ids:
+                        required_similarity = 1 - direct * (1 - AUTO_IMPROVEMENT)
+                        report(f"No eligible route reached the required cosine similarity {required_similarity:.6f} "
+                               f"on every step ({AUTO_IMPROVEMENT:.0%} less distance than going direct).")
+                    else:
+                        report("The index search found no intermediate candidates.")
                 if require_full and not automatic and len(ids) != count:
                     raise ValueError(
                         f"Part {segment + 1} ({source.path.name} to {destination.path.name}) has "
