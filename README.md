@@ -23,6 +23,23 @@ similar tracks, sonic journeys and DJ Stretch.
 See the [English installation and user guide](docs/distribution.md) for the
 full menu paths, index maintenance and third-party notices.
 
+## Find similar tracks without opening foobar2000
+
+Extract the bundled Windows x64 `.fb2k-component` with a ZIP tool and open
+PowerShell in the extracted `engine` folder. This example uses the included
+Python and the existing index in the default foobar2000 profile.
+
+```powershell
+$db = Join-Path $env:APPDATA 'foobar2000-v2\foo_sonic\sonic.sqlite3'
+$seed = 'D:\Music\Artist\Album\Track.flac'
+& .\python\python.exe -m foo_sonic --db $db similar $seed --limit 5 --json
+```
+
+Replace `$seed` with the full path to a track you have already indexed. For a
+portable profile or a custom index location, set `$db` to the full path shown
+in **Library → Foo Sonic → Index status**. The search reuses the existing
+index and returns up to five matches as JSON, each with a `path` and a `score`.
+
 ## Guide en français
 
 Outil Windows de recherche musicale par le son pour foobar2000. Le moteur analyse les fichiers audio localement, calcule un vecteur par titre et retrouve les **20 voisins les plus proches** du morceau de référence. Il s’utilise depuis le menu contextuel de foobar2000 64 bits ou en ligne de commande, sans Plex ni Last.fm.
