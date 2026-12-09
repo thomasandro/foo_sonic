@@ -18,7 +18,7 @@
 #include <string_view>
 #include <utility>
 
-DECLARE_COMPONENT_VERSION("Foo Sonic", "1.0.0-rc.5", "Find similar tracks, build sonic journeys, and connect playback with DJ Stretch.");
+DECLARE_COMPONENT_VERSION("Foo Sonic", "1.0.0", "Find similar tracks, build sonic journeys, and connect playback with DJ Stretch.");
 VALIDATE_COMPONENT_FILENAME("foo_sonic.dll");
 
 namespace {
@@ -989,7 +989,7 @@ public:
         out = index == stretch ? "DJ Stretch" : "Track counts…";
     }
     bool get_description(t_uint32 index, pfc::string_base& out) override {
-        out = index == stretch ? "Toggle sonic transitions between tracks during normal playback."
+        out = index == stretch ? "Toggle sonic transitions in Default or Random playback order."
             : "Choose the track count for similarity searches and the mode and limits for DJ Stretch.";
         return true;
     }

@@ -16,9 +16,9 @@ similar tracks, sonic journeys and DJ Stretch.
    Index current selection**.
 3. Right-click one track for **Find 20 similar tracks** or **Discover similar tracks**,
    or select two or more tracks for **Create sonic journey**.
-4. Switch to normal playback order and choose **Playback → Foo Sonic → DJ Stretch**
-   during playback. By default, it queues three tracks between the current track and the next.
-   Change that number in **Preferences → Advanced → Tools → Foo Sonic**.
+4. Choose **Playback → Foo Sonic → DJ Stretch** during playback in **Default** or
+   **Random** order. By default, it queues three intermediate tracks. Change
+   the number or enable Auto in **Playback → Foo Sonic → Track counts…**.
 
 See the [English installation and user guide](docs/distribution.md) for the
 full menu paths, index maintenance and third-party notices.
@@ -51,7 +51,7 @@ Si les canaux s’annulent au moment de créer le mix mono utilisé par MusiCNN,
 
 Dans **Index status**, **Clean up old paths…** affiche un aperçu et demande confirmation avant de retirer les anciennes entrées de l’index. Un chemin est proposé si son fichier a disparu d’un dossier local accessible où Foo Sonic retrouve au moins un titre déjà indexé et inchangé. Les chemins des disques débranchés, des partages réseau et des dossiers impossibles à vérifier restent dans l’index. Foo Sonic revérifie chaque chemin au moment de la suppression. Les fichiers musicaux restent sur le disque.
 
-**Playback → Foo Sonic → DJ Stretch** active les transitions pendant la lecture, en ordre normal. Foo Sonic prépare en arrière-plan un parcours entre le titre en cours et le suivant, puis utilise la file d’attente pour jouer les intermédiaires et reprendre la playlist au titre suivant. La playlist d’origine reste intacte. Dans **Playback → Foo Sonic → Track counts…**, choisissez un nombre fixe ou cochez **Use Auto mode** et réglez le maximum. Auto choisit le nombre d’intermédiaires et peut garder une transition directe. Les deux réglages vont de 0 à 20, valent 3 par défaut et sont mémorisés séparément. Avec 0, la transition est toujours directe. Dans les deux modes, le DJ écarte les intermédiaires déjà joués et les versions qu’il reconnaît grâce aux tags artiste et titre. Cet historique est réinitialisé à l’arrêt de la lecture ou à la désactivation de DJ Stretch. Le DJ laisse la priorité à la file manuelle et laisse la lecture suivre son cours si le calcul arrive trop tard ou si le nombre fixe ne peut pas être atteint.
+**Playback → Foo Sonic → DJ Stretch** active les transitions pendant la lecture. En ordre normal, Foo Sonic prépare un parcours jusqu’à la ligne suivante. En **Random**, il tire la destination dans la playlist en cours et la programme après les intermédiaires. Si Auto garde une transition directe, il programme la destination seule. Dans **Playback → Foo Sonic → Track counts…**, choisissez un nombre fixe ou cochez **Use Auto mode** et réglez le maximum. Les deux réglages vont de 0 à 20, valent 3 par défaut et sont mémorisés séparément. Avec 0, la transition est toujours directe. Le DJ écarte les intermédiaires déjà joués et les versions qu’il reconnaît grâce aux tags artiste et titre. Cet historique est réinitialisé à l’arrêt de la lecture ou à la désactivation de DJ Stretch. Le DJ laisse la priorité à la file manuelle et laisse la lecture suivre son cours si le calcul arrive trop tard ou si le nombre fixe ne peut pas être atteint.
 
 Pour créer un parcours, sélectionnez au moins deux titres dans une playlist, puis choisissez **Foo Sonic → Create sonic journey** dans le menu contextuel. Dans le dialogue, **Move up** et **Move down** changent l’ordre de lecture. Sélectionnez une ligne et réglez **Tracks to next** sur 0 à 20 (9 par défaut). Le nombre s’applique au passage vers la ligne suivante. **Apply to all gaps** applique cette valeur à toutes les paires. Choisissez 0 pour enchaîner deux titres directement. **Create playlist** lance le calcul en arrière-plan et affiche la progression par paire. Si l’index manque de titres intermédiaires, Foo Sonic indique la paire concernée pour que vous puissiez réduire le nombre demandé.
 

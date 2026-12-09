@@ -5,34 +5,83 @@
 #include <algorithm>
 #include <atomic>
 #include <memory>
+#include <random>
 #include <utility>
 
 namespace sonic {
 namespace {
 
+// Indices of the built-in playback orders.
+constexpr t_size default_order = 0;
+constexpr t_size random_order = 3;
+
 struct Transition {
-    t_size playlist;
-    t_size position;
-    metadb_handle_ptr source;
-    metadb_handle_ptr destination;
-    bool operator==(const Transition&) const = default;
+    t_size order;
+    GUID playlist_id;
+    t_playback_queue_item source;
+    t_playback_queue_item destination;
 };
 
-std::optional<Transition> next_transition() {
-    const auto manager = playlist_manager::get();
-    const auto player = playback_control::get();
-    // Default is the first built-in playback order.
-    if (manager->playback_order_get_active() != 0 || player->get_stop_after_current()) return std::nullopt;
-    Transition pair{};
+std::optional<t_playback_queue_item> playing_playlist_track(const playlist_manager_v5::ptr& manager,
+                                                          const playback_control::ptr& player) {
+    t_playback_queue_item source{};
     metadb_handle_ptr current;
-    if (!manager->get_playing_item_location(&pair.playlist, &pair.position) ||
-        !player->get_now_playing(pair.source) ||
-        !manager->playlist_get_item_handle(current, pair.playlist, pair.position) || current != pair.source ||
-        !manager->playlist_get_item_handle(pair.destination, pair.playlist, pair.position + 1) ||
-        pair.source == pair.destination || pair.source->get_subsong_index() || pair.destination->get_subsong_index()) {
+    if (!manager->get_playing_item_location(&source.m_playlist, &source.m_item) ||
+        !player->get_now_playing(source.m_handle) || source.m_handle->get_subsong_index() ||
+        !manager->playlist_get_item_handle(current, source.m_playlist, source.m_item) || current != source.m_handle) {
         return std::nullopt;
     }
-    return pair;
+    return source;
+}
+
+bool destination_matches(const playlist_manager_v5::ptr& manager, const Transition& pair) {
+    const auto& destination = pair.destination;
+    metadb_handle_ptr current;
+    return destination.m_playlist < manager->get_playlist_count() &&
+        manager->playlist_get_guid(destination.m_playlist) == pair.playlist_id &&
+        manager->playlist_get_item_handle(current, destination.m_playlist, destination.m_item) &&
+        current == destination.m_handle;
+}
+
+std::optional<Transition> next_transition() {
+    const auto manager = playlist_manager_v5::get();
+    const auto player = playback_control::get();
+    const auto order = manager->playback_order_get_active();
+    if ((order != default_order && order != random_order) || player->get_stop_after_current()) return std::nullopt;
+    const auto source = playing_playlist_track(manager, player);
+    if (!source) return std::nullopt;
+
+    const auto playlist = source->m_playlist;
+    const auto playlist_id = manager->playlist_get_guid(playlist);
+    const auto destination = [&](t_size position) -> std::optional<Transition> {
+        metadb_handle_ptr track;
+        pfc::string8 native;
+        if (!manager->playlist_get_item_handle(track, playlist, position) || track == source->m_handle ||
+            track->get_subsong_index() || !filesystem::g_get_native_path(track->get_path(), native)) {
+            return std::nullopt;
+        }
+        return Transition{order, playlist_id, *source, {track, playlist, position}};
+    };
+    if (order == default_order) return destination(source->m_item + 1);
+
+    const auto count = manager->playlist_get_item_count(playlist);
+    if (count < 2) return std::nullopt;
+    static std::mt19937 random{std::random_device{}()};
+    std::uniform_int_distribution<t_size> pick(0, count - 2);
+    for (unsigned attempt = 0; attempt < 8; ++attempt) {
+        const auto position = pick(random);
+        if (auto pair = destination(position + (position >= source->m_item))) return pair;
+    }
+    // Most playlists find a destination immediately. Use reservoir sampling for sparse ones.
+    std::optional<Transition> chosen;
+    t_size eligible = 0;
+    for (t_size position = 0; position < count; ++position) {
+        if (auto pair = destination(position);
+            pair && std::uniform_int_distribution<t_size>(1, ++eligible)(random) == 1) {
+            chosen = std::move(pair);
+        }
+    }
+    return chosen;
 }
 
 std::vector<t_playback_queue_item> queue_items(const playlist_manager::ptr& manager) {
@@ -126,7 +175,7 @@ public:
         fb2k::inMainThread([this, track, revision] {
             safely([&] {
                 if (!enabled_ || revision != revision_) return;
-                if (track == expected_ && queued_pair_ && track != queued_pair_->destination) {
+                if (track == expected_ && queued_pair_ && track != queued_pair_->destination.m_handle) {
                     remember_intermediate(track);
                 }
                 if (!owned_.empty() && track != expected_) withdraw();
@@ -151,11 +200,13 @@ public:
     void clock_tick() {
         if (!enabled_ || owned_.empty() || !queued_pair_) return;
         const auto player = playback_control::get();
-        auto manager = playlist_manager::get();
+        const auto manager = playlist_manager_v5::get();
+        const auto& pair = *queued_pair_;
         metadb_handle_ptr current;
-        const bool source_changed = player->get_now_playing(current) && current == queued_pair_->source &&
-            next_transition() != queued_pair_;
-        if (source_changed || player->get_stop_after_current() || manager->playback_order_get_active() != 0) {
+        const bool source_changed = player->get_now_playing(current) && current == pair.source.m_handle &&
+            playing_playlist_track(manager, player) != pair.source;
+        if (source_changed || player->get_stop_after_current() || manager->playback_order_get_active() != pair.order ||
+            !destination_matches(manager, pair)) {
             fb2k::inMainThread([this, revision = revision_] {
                 safely([&] { if (revision == revision_) withdraw(); });
             });
@@ -193,6 +244,10 @@ public:
                 ++remaining;
             }
             owned_ = std::move(current);
+            if (!owned_.empty() && queued_pair_ && queued_pair_->order == random_order &&
+                owned_.back() != queued_pair_->destination) {
+                fb2k::inMainThread([this] { safely([&] { withdraw(); }); });
+            }
         }
     }
 
@@ -253,8 +308,8 @@ private:
         const auto pair = next_transition();
         if (!pair) return;
         pfc::string8 from, to;
-        if (!filesystem::g_get_native_path(pair->source->get_path(), from) ||
-            !filesystem::g_get_native_path(pair->destination->get_path(), to)) return;
+        if (!filesystem::g_get_native_path(pair->source.m_handle->get_path(), from) ||
+            !filesystem::g_get_native_path(pair->destination.m_handle->get_path(), to)) return;
         std::vector<JourneyStop> stops{{utf8_path(from.c_str()), options.count}, {utf8_path(to.c_str()), 0}};
         JourneyOptions settings;
         if (options.automatic) settings.auto_max = options.count;
@@ -279,23 +334,27 @@ private:
     }
 
     void finish_transition(const Transition& pair, const StretchOptions& options, metadb_handle_list_cref tracks) {
-        const auto manager = playlist_manager::get();
-        if (!enabled_ || options_() != options || manager->queue_is_active() || next_transition() != pair) {
+        const auto manager = playlist_manager_v5::get();
+        const auto player = playback_control::get();
+        if (!enabled_ || options_() != options || manager->queue_is_active() || player->get_stop_after_current() ||
+            manager->playback_order_get_active() != pair.order || playing_playlist_track(manager, player) != pair.source ||
+            !destination_matches(manager, pair)) {
             log_transition("Transition no longer current.");
             return;
         }
         const auto added = tracks.get_count();
         if (!added) {
             log_transition("Auto chose a direct transition.");
-            return;
+            if (pair.order != random_order) return;
         }
         const pfc::vartoggle_t<bool> edit(editing_, true);
         for (const auto& track : tracks) manager->queue_add_item(track);
-        // Queue the original row to return to its playlist position after detached DJ tracks.
-        manager->queue_add_item_playlist(pair.playlist, pair.position + 1);
+        // Keep the chosen destination anchored to its original playlist row.
+        manager->queue_add_item_playlist(pair.destination.m_playlist, pair.destination.m_item);
         owned_ = queue_items(manager);
         queued_pair_ = pair;
-        log_transition("Queued " + std::to_string(added) + " intermediate tracks.");
+        if (added) log_transition("Queued " + std::to_string(added) + " intermediate tracks.");
+        else log_transition("Queued the Random destination for direct playback.");
     }
 
     SearchRequest request_;

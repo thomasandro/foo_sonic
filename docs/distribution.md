@@ -1,4 +1,4 @@
-# Foo Sonic 1.0.0-rc.5 for Windows x64
+# Foo Sonic 1.0.0 for Windows x64
 
 ## Install and update
 
@@ -17,8 +17,8 @@ FFmpeg, FFprobe and the audio model. Indexing and playlists work offline.
 
 ## Use DJ Stretch during playback
 
-1. Set **Playback → Order** to **Default** and play a track that has another track
-   after it in the playlist.
+1. Set **Playback → Order** to **Default** or **Random** and start playback in a
+   playlist.
 2. Choose **Playback → Foo Sonic → DJ Stretch** to turn it on. Foo Sonic prepares
    a sonic transition in the background and queues the intermediate tracks before
    returning to the next original title. Your original playlist keeps its tracks
@@ -29,9 +29,17 @@ FFmpeg, FFprobe and the audio model. Indexing and playlists work offline.
    tracks and can keep a direct transition. Use 0 to always play directly.
    Use the same **DJ Stretch** menu command again to turn it off.
 
-DJ Stretch gives priority to manually queued tracks. Normal playback continues
-if a transition arrives too late or a fixed count cannot be filled. This
-version supports sequential playback. In both modes, DJ Stretch remembers
+In **Random**, Foo Sonic picks a destination from the playing playlist and
+queues it after the intermediate tracks. For a direct Auto transition, it
+queues the destination alone. This works with the native playback queue.
+
+If Queue Viewer is already queuing random tracks, choose **Suspendre
+l’anticipation** in Queue Viewer 0.7.4 to let DJ Stretch plan the next
+transition when the queue is free. Manually queued tracks keep their priority.
+
+DJ Stretch gives priority to manually queued tracks. Playback follows
+foobar2000's selected order if a transition arrives too late or a fixed count
+cannot be filled. In both modes, DJ Stretch remembers
 played intermediate tracks until playback stops or DJ Stretch is turned off.
 It skips those tracks and versions it can identify from artist and title tags.
 
@@ -105,7 +113,7 @@ it for the next library update, selection update, or retry of failed files.
   `engine/ffmpeg/bin/` are the unmodified LGPL shared members of
   `ffmpeg-n8.1.3-41-ga8029b6528-win64-lgpl-shared-8.1.zip` from the
   [FFmpeg-Builds release](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-11-26-12-56).
-  License texts are in `licenses/`. The companion `foo_sonic-1.0.0-rc.5-ffmpeg-source.zip`
+  License texts are in `licenses/`. The companion `foo_sonic-1.0.0-ffmpeg-source.zip`
   provides [the upstream FFmpeg revision](https://github.com/FFmpeg/FFmpeg/tree/a8029b6528fecbcb5d99b331cfc76e6467b9bc77)
   and the [build recipes and patches](https://github.com/FFmpeg-Builds/FFmpeg-Builds/tree/d05871a37b5fc80e00714c708edec35c7b9ebfb0).
   The recipes record the sources and build settings of the additional libraries
